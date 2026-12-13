@@ -85,6 +85,8 @@ export function createConsoleServer(app) {
     return !disabledReason(flag, cfg);
   }
 
+  const nativeReports = new Map();
+  const programsEnabled = () => v2ToolEnabled('files') && app.filesCfgV2().enabled;
   const workshopAllowed = key => {
     if (!v2ToolEnabled('skills') || socialV2.paused || cfg.socialV2.enabled === false || !isSessionAllowed(key)) return false;
     const scopes = cfg.socialV2.workshop?.scopes;
@@ -92,7 +94,7 @@ export function createConsoleServer(app) {
   };
   let workshopSecret;
   const workshop = createWorkshop({ directory: STATE_DIR, allowed: workshopAllowed,
-    programs: () => v2ToolEnabled('files') && app.filesCfgV2().enabled,
+    programs: programsEnabled,
     policy: () => cfg.socialV2.workshop ?? {},
     sourceFile: (...args) => app.workshopSourceV2(...args),
     safe: value => redactKnownTokensOnly(value) === value && !value.includes(workshopSecret || '\u0000'),
@@ -101,11 +103,21 @@ export function createConsoleServer(app) {
 
   function workshopHints(key) {
     if (!workshopAllowed(key)) return '';
+    const report = nativeReports.get(key === PLAY_KEY ? 'play' : 'chat');
+    if (report && Date.now() - report.at < 600000 && !report.names.has('qq_skill_run')) return '';
     try {
       const { skills } = workshop.cards(key, app.state.sessions?.[key]);
-      const result = skills.map(({ title, summary }) => `${title}：${summary}`);
+      const result = ['以本轮工具为准。qq_skill_run 的 list 查这里已经批准的技能，run 使用'];
+      const blocked = workshop.learningBlock(key);
+      if (blocked) result.push(`${blocked}，暂不接新委托`);
+      else {
+        const program = programsEnabled() ? '，也能请它写在独立沙箱里试跑的小程序' : '';
+        result.push(`想学新本领时，可用 learn 把非私密目标交给 Opus 5.5 制作工具${program}。提交不等于学会，测试、复核和管理员批准后才能用`);
+      }
+      if (skills.length) result.push(`最近已批准：${skills.map(({ title, summary }) => `${title}：${summary}`).join('；')}`);
+      else result.push('这里还没有已批准的技能');
       const idea = workshop.journal.idea(key);
-      if (idea && ['create', 'improve'].includes(idea.kind)) result.push(`可选练习：${idea.goal}（ideas 查看，想做再 study）`);
+      if (!blocked && idea && ['create', 'improve'].includes(idea.kind)) result.push(`可选练习：${idea.goal}（ideas 查看，想做再 study）`);
       return result.join('；').slice(0, 560);
     } catch { return ''; }
   }
@@ -183,7 +195,6 @@ export function createConsoleServer(app) {
     };
     // 二代会话工具必须仍命中当前模式的白名单/准入；避免白名单移除后旧 agentToken 继续读状态。
     const v2SessionAllowed = isSessionAllowed;
-    const nativeReports = new Map();
     const actions = agentActions({ cfg, allowed, agentTokenOk, agentTokenOkSend, sentByPlay, tokenErrorV2,
       v2SessionAllowed, v2ToolEnabled, shouldBlockSilentReply, playShareGateV2, PLAY_KEY,
       deliver, drawV2, makeVideoV2, filesOpV2, workshop, sessionFor: key => app.state.sessions?.[key],

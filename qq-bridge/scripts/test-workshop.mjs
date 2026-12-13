@@ -100,6 +100,13 @@ test('仅已注册的 aiohub-opus 5.5 high；错误模型、截断、异常或�
   for (let index = 0; index < 3; index++) await assert.rejects(send());
   assert.equal(calls.length, 4);
   assert.ok(calls.every(body => body.model === MODEL && body.output_config.effort === 'high' && !body.tools));
+  const parse = text => registeredOpus(directory, env, async () => Response.json({ model: MODEL, stop_reason: 'end_turn',
+    content: [{ type: 'text', text }] }))('任务', {}, new AbortController().signal);
+  const sample = { spec: { source: String.raw`const numbers = /\d+\s*/;` } };
+  assert.deepEqual(await parse(JSON.stringify(sample)), sample);
+  await assert.rejects(parse(JSON.stringify({ spec: { source: String.raw`\\server\folder` } })), /产物不符合要求/);
+  await assert.rejects(parse(JSON.stringify({ cases: [{ password: 'fake-value' }] })), /产物不符合要求/);
+  await assert.rejects(parse(String.raw`{"summary":"\u002fhome\u002fdemo"}`), /产物不符合要求/);
   assert.throws(() => registeredOpus(directory, {}));
   provider.models = [];
   save();
@@ -112,6 +119,7 @@ test('有状态应用：创作、复核、试用、审批、并发防重、持�
   assert.equal(first.stage, 'pending');
   assert.equal(events[0].status, 'completed');
   assert.equal(messages.length, 3);
+  assert.equal(messages[1].data.goal, learning.goal);
   assert.equal(messages[2].data.cases, undefined);
   assert.equal(await ref(), undefined);
   assert.equal((await admin('preview', first, { action: 'water', input: { amount: 1 } })).state.water, 1);
@@ -140,6 +148,18 @@ test('有状态应用：创作、复核、试用、审批、并发防重、持�
   assert.equal(await ref(), undefined);
   await admin('forget', (await items())[0]);
   assert.deepEqual(await items(), []);
+});
+
+test('工坊把多行说明收成一行，不放行其他控制字符；提示与委托共用额度', async context => {
+  const replies = [{ ...plan, method: '播种\r\n浇水' }, draft, { ...review, summary: '安全\t可用' }, { ...plan, title: '坏\u0000标题' }];
+  const harness = fixture(context, { mentor: () => async () => replies.shift() });
+  const pending = await harness.createVersion(learning);
+  const { artifact } = await harness.admin('detail', pending);
+  assert.equal(artifact.method, '播种 浇水');
+  assert.equal(artifact.review, '安全 可用');
+  assert.equal(harness.service.learningBlock(scope), null);
+  assert.equal((await harness.createVersion(learning)).stage, 'failed');
+  assert.match(harness.service.learningBlock(scope), /额度/);
 });
 
 test('未经许可的提案、伪造程序、测试未过及服务中断均不能发布', async context => {
@@ -342,7 +362,22 @@ test('真实夜间调度：清醒、被叫醒时不复盘，重新入睡只处�
   assert.equal(requests.length, 1);
   assert.equal(requests[0].tools[0].tool, 'free_time');
   assert.match(harness.workshopHints('play:main'), /拼图游戏/);
-  assert.equal(harness.workshopHints(scope), '');
+  assert.doesNotMatch(harness.workshopHints(scope), /拼图游戏/);
+});
+
+test('空工坊也说明能委托但未学会，按窗口、文件权限和总开关更新', async context => {
+  const harness = await bridgeHarness({ config: { socialV2: { tools: { skills: true } } } });
+  context.after(() => harness.close());
+  const prompt = () => harness.buildWakePromptV2(scope, 'privateMessage');
+  assert.match(prompt(), /qq_skill_run.*learn.*Opus 5.5.*独立沙箱.*管理员批准.*还没有已批准/);
+  assert.match(harness.buildWakePromptV2('play:main', 'proactiveCheck'), /qq_skill_run.*learn/);
+  assert.doesNotMatch(harness.buildWakePromptV2('play:main', 'goPlay'), /qq_skill_run/);
+  assert.doesNotMatch(harness.buildWakePromptV2('group:456', 'atMention'), /qq_skill_run/);
+  harness.cfg.socialV2.tools.files = false;
+  assert.match(prompt(), /qq_skill_run.*learn/);
+  assert.doesNotMatch(prompt(), /独立沙箱/);
+  harness.cfg.socialV2.tools.skills = false;
+  assert.doesNotMatch(prompt(), /qq_skill_run/);
 });
 
 test('复盘只能建议整理；不传存档，停用后清理过时建议，停用复盘不再外发', async context => {
@@ -391,6 +426,9 @@ test('真实 HTTP 与原生插件：只放行选定会话，Agent 不能审批�
     const own = () => play.execute({ op: 'list' }, { agent: { id: 'play-session' } });
     await assert.rejects(own(), /未开放/);
     const tool = defs('chat').find(item => item.name === 'qq_skill_run');
+    await fetch(`${base}/api/status`, { headers: { 'x-console-token': consoleToken(), 'x-agent-session': 'garden-session',
+      'x-qq-native-tools': 'qq_get_prompt' } });
+    assert.equal(harness.workshopHints(key), '');
     const call = async body => JSON.parse((await tool.execute(body, { agent: { id: 'garden-session' } })).text);
     const admin = (body, headers = {}) => fetch(`${base}/api/workshop`, { method: 'POST',
       headers: { 'content-type': 'application/json', 'x-console-token': consoleToken(), ...headers }, body: JSON.stringify(body) });

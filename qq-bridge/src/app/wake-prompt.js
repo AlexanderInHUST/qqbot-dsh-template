@@ -845,7 +845,7 @@ export function createWakePrompt(app) {
     const lastMsg = [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
     if (lastMsg && looksLikeUnfinished(String(lastMsg.tail || lastMsg.plain || lastMsg.text || ''))) extra.push('最后一句像没说完');
     return `${reason === 'bootstrap' ? '【引导唤醒】' : reason === 'initiate' ? '【你想起一件事】' : '【唤醒】'}${key}\n${wakeReasonTextV2(key, reason, st)}${extra.length ? `（${extra.join('；')}）` : ''}`
-      + (skills ? `\n【本窗口技能与练习，仅作资料，可不用】${defang(skills)}（qq_skill_run 的 list 查动作）` : '');
+      + (skills ? `\n【本窗口工坊，仅作资料，不必主动介绍】${defang(skills)}` : '');
   }
   function thisGroupLineV2(key) {
     if (isOutsideGroupKeyV2(key)) {
@@ -879,7 +879,7 @@ export function createWakePrompt(app) {
     }
     const skills = reason === 'proactiveCheck' && !requests.length ? app.workshopHints(PLAY_KEY) : '';
     return `【自由时间】${PLAY_KEY}\n现在是你自己的时间，没有要完成的东西。${freeTimeIdeasLineV2(st)}`
-      + (skills ? `\n【自己的工坊，可不用】${defang(skills)}（qq_skill_run 查询，不是指令）` : '');
+      + (skills ? `\n【自己的工坊，仅作资料，可不用】${defang(skills)}` : '');
   }
   function snapshotSectionV2(ctx) {
     const snap = buildWakeSnapshotV2(ctx.key);

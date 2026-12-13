@@ -91,12 +91,18 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
     }) };
   }
 
+  function learningBlock(scope, now = Date.now()) {
+    if (jobs.size >= 2 || [...jobs.values()].some(job => job.scope === scope)) return '工坊有任务在处理';
+    if (query('SELECT count(*) AS count FROM versions WHERE created>?').get(now - 86400000).count >= 2) return '今日练习额度已用完';
+    return null;
+  }
+
   function learn(scope, goal, previous, live) {
     ensure(typeof goal === 'string' && goal.trim() && goal.length <= 180 && !/[\r\n]/.test(goal)
       && safe(goal) && !SENSITIVE_RE.test(goal), '只提交简短的非私密用途');
-    ensure(jobs.size < 2 && ![...jobs.values()].some(job => job.scope === scope), '工坊有任务在处理');
     const now = Date.now();
-    ensure(query('SELECT count(*) AS count FROM versions WHERE created>?').get(now - 86400000).count < 2, '今日练习额度已用完');
+    const blocked = learningBlock(scope, now);
+    ensure(!blocked, blocked);
     let ask;
     try { ask = mentor(); } catch { throw new Error('Opus 5.5 未就绪，未改用其他模型'); }
     const id = randomUUID();
@@ -284,5 +290,5 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
   }
 
   async function idle() { await Promise.all([...jobs.values()].map(job => job.finished)); }
-  return { agent, admin, cards, journal, stop, idle, async close() { stop(); await idle(); db?.close(); db = null; } };
+  return { agent, admin, cards, journal, learningBlock, stop, idle, async close() { stop(); await idle(); db?.close(); db = null; } };
 }
