@@ -77,7 +77,8 @@ test('三个实际预设：旧别名、图片通道、学习任务分别处理',
 
 test('面板只保存修改项，旧设置与未知扩展保留，依赖开关不被顺带开启', async () => {
   const original = { customOld: false, draw: false };
-  const harness = await bridgeHarness({ config: { socialV2: { tools: original, speech: { mode: 'off' } } } });
+  const workshop = { scopes: [], reflection: false, publicRead: false, groupClues: false };
+  const harness = await bridgeHarness({ config: { socialV2: { tools: original, workshop, speech: { mode: 'off' } } } });
   const server = harness.startConsoleServer();
   try {
     if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
@@ -88,10 +89,12 @@ test('面板只保存修改项，旧设置与未知扩展保留，依赖开关�
     assert.ok(before.toolPanel.every(row => row.observations.length === 0));
     const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({
       tools: { getRecent: false, sendVoice: 'true', bogus: true, draw: null },
+      workshop: { clues: true, scopes: null, reflection: 'true', groupClues: 1 },
     }) });
     assert.equal(response.status, 200);
     const saved = JSON.parse(fs.readFileSync(`${harness.temp}/config.json`, 'utf8')).socialV2;
     assert.deepEqual(saved.tools, { ...original, getRecent: false });
+    assert.deepEqual(saved.workshop, { ...workshop, clues: true });
     assert.equal(saved.speech.mode, 'off');
     assert.equal(harness.v2ToolEnabled('sendVoice'), false);
     assert.equal(harness.v2ToolEnabled('setStickerRemark'), false);

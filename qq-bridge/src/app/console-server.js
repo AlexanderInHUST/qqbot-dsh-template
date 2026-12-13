@@ -94,6 +94,7 @@ export function createConsoleServer(app) {
   };
   let workshopSecret;
   const workshop = createWorkshop({ directory: STATE_DIR, allowed: workshopAllowed,
+    groupAllowed: key => isSessionAllowed(key),
     programs: programsEnabled,
     policy: () => cfg.socialV2.workshop ?? {},
     sourceFile: (...args) => app.workshopSourceV2(...args),
@@ -102,12 +103,14 @@ export function createConsoleServer(app) {
   });
 
   function workshopHints(key) {
-    if (!workshopAllowed(key)) return '';
     const report = nativeReports.get(key === PLAY_KEY ? 'play' : 'chat');
     if (report && Date.now() - report.at < 600000 && !report.names.has('qq_skill_run')) return '';
     try {
+      const clue = workshop.journal.destination(key) ? '如果自己发现值得反复用、现有工具又做不好的事，可静默用 qq_skill_run 的 clue 留抽象难点，只选三项，不记人和原文，不必每次都做或告诉别人' : '';
+      if (!workshopAllowed(key)) return clue ? `${clue}。这里仅能留线索，不能查用或委托技能。` : '';
       const { skills } = workshop.cards(key, app.state.sessions?.[key]);
       const result = ['以本轮工具为准。qq_skill_run 的 list 查这里已经批准的技能，run 使用'];
+      if (clue) result.push(clue);
       const blocked = workshop.learningBlock(key);
       if (blocked) result.push(`${blocked}，暂不接新委托`);
       else {
@@ -3891,7 +3894,7 @@ export function createConsoleServer(app) {
       },
       reflectWorkshop(night) {
         if (!v2ToolEnabled('skills') || socialV2.paused || cfg.socialV2.enabled === false) return;
-        try { workshop.journal.reflect(night); } catch { log('[工坊] 夜间复盘未启动'); }
+        try { workshop.journal.reflect(night, () => app.sleepStateV2().kind === 'asleep'); } catch { log('[工坊] 夜间复盘未启动'); }
       },
       v2ToolEnabled,
     },

@@ -10,8 +10,8 @@ import { readPublicText } from '../safe-fetch.js';
 import { learning } from './learning.js';
 
 const require = createRequire(import.meta.url);
-const select = `SELECT versions.*, apps.scope, apps.active, apps.revision, apps.state, apps.uses
-  FROM versions JOIN apps ON apps.id = versions.app`;
+const select = `SELECT versions.*, apps.scope, apps.active, apps.revision, apps.state, apps.uses, auto_studies.night
+  FROM versions JOIN apps ON apps.id = versions.app LEFT JOIN auto_studies ON auto_studies.version_id=versions.id`;
 
 function open(file) {
   const { DatabaseSync } = require('node:sqlite');
@@ -27,6 +27,9 @@ function open(file) {
     CREATE TABLE IF NOT EXISTS reads (app TEXT NOT NULL, accessed INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS observations (scope TEXT, tool TEXT, total INTEGER, failures INTEGER, updated INTEGER, PRIMARY KEY(scope,tool));
     CREATE TABLE IF NOT EXISTS nights (scope TEXT, night TEXT, started INTEGER, PRIMARY KEY(scope,night));
+    CREATE TABLE IF NOT EXISTS clues (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, scope TEXT NOT NULL,
+      subject TEXT NOT NULL, friction TEXT NOT NULL, need TEXT NOT NULL, created INTEGER NOT NULL, handled INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS auto_studies (night TEXT PRIMARY KEY, version_id TEXT UNIQUE, started INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ideas (scope TEXT PRIMARY KEY, id TEXT UNIQUE, kind TEXT, goal TEXT,
       target TEXT REFERENCES versions(id) ON DELETE CASCADE, other TEXT REFERENCES versions(id) ON DELETE CASCADE, created INTEGER);
     CREATE TRIGGER IF NOT EXISTS clear_replaced AFTER UPDATE OF active ON apps WHEN old.active IS NOT new.active
@@ -44,7 +47,7 @@ function compatible(initial, state) {
   return old;
 }
 
-export function createWorkshop({ directory, allowed, safe, mentor = registeredOpus, emit = () => {}, programs = () => false,
+export function createWorkshop({ directory, allowed, groupAllowed = () => false, safe, mentor = registeredOpus, emit = () => {}, programs = () => false,
   sourceFile, policy = () => ({}), fetchText = readPublicText }) {
   let db;
   let signingKey = randomBytes(32);
@@ -53,7 +56,7 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
   const store = () => db ??= open(join(directory, 'workshop.sqlite'));
   const query = sql => store().prepare(sql);
   const byId = id => query(`${select} WHERE versions.id=?`).get(id);
-  const journal = learning({ query, transaction, jobs, allowed, mentor, safe, emit, byId, policy });
+  const journal = learning({ query, transaction, jobs, allowed, groupAllowed, mentor, safe, emit, byId, policy, learn });
   function transaction(change) {
     store().exec('BEGIN IMMEDIATE');
     try {
@@ -97,17 +100,24 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
     return null;
   }
 
-  function learn(scope, goal, previous, live) {
+  function learn(scope, goal, previous, live, night) {
     ensure(typeof goal === 'string' && goal.trim() && goal.length <= 180 && !/[\r\n]/.test(goal)
       && safe(goal) && !SENSITIVE_RE.test(goal), '只提交简短的非私密用途');
     const now = Date.now();
     const blocked = learningBlock(scope, now);
     ensure(!blocked, blocked);
+    if (night) {
+      ensure(live() && !query('SELECT 1 FROM auto_studies WHERE night=? OR started>?').get(night, now - 86400000));
+      ensure(!query(`SELECT 1 FROM versions JOIN apps ON apps.id=versions.app WHERE scope=? AND stage='pending'`).get(scope));
+      if (previous) ensure(!permissions(JSON.parse(previous.artifact).spec).length);
+      else ensure(query('SELECT count(*) AS count FROM apps WHERE scope=? AND active IS NOT NULL').get(scope).count < 30);
+    }
     let ask;
     try { ask = mentor(); } catch { throw new Error('Opus 5.5 未就绪，未改用其他模型'); }
     const id = randomUUID();
     const app = previous?.app ?? randomUUID();
     transaction(() => {
+      if (night) query('INSERT INTO auto_studies VALUES(?,?,?)').run(night, id, now);
       if (!previous) query('INSERT INTO apps(id,scope,updated) VALUES(?,?,?)').run(app, scope, now);
       const version = query('SELECT coalesce(max(version),0)+1 AS next FROM versions WHERE app=?').get(app).next;
       query('INSERT INTO versions(id,app,version,parent,stage,created) VALUES(?,?,?,?,?,?)')
@@ -123,12 +133,13 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
       let outcome = 'failed';
       try {
         const data = { goal, previous: old && { method: old.method, spec: old.spec }, usage: previous?.uses ?? 0,
-          programs: programs(), policy: policy() };
+          programs: programs(), policy: night ? { publicRead: false } : policy() };
         const artifact = await develop(data, ask, controller.signal, stage => {
           check();
           query('UPDATE versions SET stage=? WHERE id=?').run(stage, id);
         });
         check();
+        if (night) ensure(artifact.risk === 'low' && !permissions(artifact.spec).length);
         compatible(artifact.spec.initial, byId(id).state);
         const json = JSON.stringify(artifact);
         ensure(safe(json) && Buffer.byteLength(json) <= 150000);
@@ -177,9 +188,14 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
   }
 
   async function agent(scope, session, body, live) {
-    ensure(allowed(scope) && session && live(), '本窗口未开放技能工坊');
+    ensure(session && live(), '本窗口未开放技能工坊');
     const { op, ref, action, input } = body;
     const valid = (...names) => fields(body, ['key', 'op', ...names]);
+    if (op === 'clue') {
+      valid('clue');
+      return journal.note(scope, body.clue);
+    }
+    ensure(allowed(scope), '本窗口未开放技能工坊');
     if (op === 'list') {
       valid('page');
       return cards(scope, session, body.page);
@@ -234,7 +250,7 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
       ensure(Number.isInteger(page) && page >= 0 && page < 100000);
       const rows = query(`${select} ORDER BY created DESC, versions.id LIMIT 21 OFFSET ?`).all(page * 20);
       const ideas = query('SELECT * FROM ideas WHERE created>? ORDER BY created DESC LIMIT 20').all(Date.now() - 604800000);
-      return { model: MODEL, ideas, more: rows.length > 20, items: rows.slice(0, 20).map(({ artifact, state: saved, ...row }) => {
+      return { model: MODEL, ideas, learning: journal.stats(), more: rows.length > 20, items: rows.slice(0, 20).map(({ artifact, state: saved, ...row }) => {
         const info = artifact && JSON.parse(artifact);
         return { ...row, title: info?.title, summary: info?.summary, tests: info?.tests, heldOut: info?.heldOut,
           program: !!info?.spec.source, risk: info?.risk, network: info && permissions(info.spec).length > 0 };
@@ -289,6 +305,6 @@ export function createWorkshop({ directory, allowed, safe, mentor = registeredOp
     for (const job of jobs.values()) job.controller.abort();
   }
 
-  async function idle() { await Promise.all([...jobs.values()].map(job => job.finished)); }
+  async function idle() { while (jobs.size) await Promise.all([...jobs.values()].map(job => job.finished)); }
   return { agent, admin, cards, journal, learningBlock, stop, idle, async close() { stop(); await idle(); db?.close(); db = null; } };
 }

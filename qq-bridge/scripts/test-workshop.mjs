@@ -33,6 +33,9 @@ const example = amount => [
 const draft = { spec, cases: [example(1), example(2)] };
 const review = { pass: true, risk: 'low', summary: '复核通过', cases: [example(3), example(4)] };
 const learning = { op: 'learn', goal: '做一个可浇水种花的小花园' };
+const clue = { op: 'clue', clue: { subject: '游戏状态', friction: '难以接续', need: '记录进度' } };
+const practice = { kind: 'create', goal: learning.goal, practice: true };
+const automatic = { clues: true, groupClues: true, autoStudy: true };
 const water = { op: 'run', action: 'water', input: { amount: 8 } };
 const program = {
   initial: { water: 0 }, actions: { water: { input: { amount: 'num' }, output: { water: 'num' } } },
@@ -299,6 +302,147 @@ dockerTest('Docker：Opus 程序演练、审批、工作区副本不影响执行
   assert.equal((await agent({ ...water, ref }, key)).output.water, 8);
   await admin('forget', (await items())[0]);
   assert.equal(fs.existsSync(file), false);
+});
+
+test('群聊仅可贡献枚举线索；真实插件、夜间调度和审核隔离', async context => {
+  pinClock('21:40');
+  context.after(resetClock);
+  let service;
+  const calls = [];
+  const replies = [practice, plan, draft, review];
+  const harness = await bridgeHarness({ config: { socialV2: { tools: { skills: true }, workshop: automatic,
+    nightSleep: { enabled: true, from: '22:00', to: '07:30' } } }, globals: { createWorkshop(options) {
+    service = createWorkshop({ ...options, mentor: () => async (prompt, data) => { calls.push(data); return replies.shift(); } });
+    return service;
+  } } });
+  const key = 'group:456';
+  harness.getSocialV2State(key).bootstrapSent = true;
+  harness.state.sessions[key] = 'clue-session';
+  const server = harness.startConsoleServer();
+  context.after(async () => { server.close(); await service.close(); await harness.close(); });
+  if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const defs = nativeToolDefs({ side: 'chat', cfg: harness.cfg, base, consoleToken: () => harness.cfg.consoleToken, log: () => {} });
+  const tool = defs.find(item => item.name === 'qq_skill_run');
+  const call = async body => JSON.parse((await tool.execute(body, { agent: { id: 'clue-session' } })).text);
+  assert.match(harness.workshopHints(key), /clue/);
+  assert.doesNotMatch(harness.workshopHints(key), /learn/);
+  assert.equal(harness.workshopHints('group:999'), '');
+  for (const op of ['list', 'inspect', 'learn', 'status', 'study', 'ideas', 'run']) await assert.rejects(call({ op }), /未开放/);
+  for (const body of [{ ...clue, goal: '原话' }, { ...clue, clue: { ...clue.clue, extra: '原话' } },
+    { ...clue, clue: { ...clue.clue, subject: '群聊原话' } }, { op: 'clue', clue: {} }]) await assert.rejects(call(body));
+  assert.equal((await call(clue)).noted, true);
+  await assert.rejects(call(clue), /线索已足够/);
+  advanceClock(660000);
+  assert.equal((await call(clue)).noted, true);
+  assert.equal(calls.length, 0);
+  advanceClock(660000);
+  harness.scheduler.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  await service.idle();
+  assert.deepEqual(calls[0], { tools: [], catalog: [], clues: [{ ...clue.clue, count: 2 }] });
+  assert.equal(calls.length, 4);
+  const { items, learning: counts, ideas } = await service.admin({ op: 'list' });
+  assert.deepEqual(counts, { total: 2, waiting: 0, autoStudy: true });
+  assert.equal(ideas.length, 0);
+  assert.equal(items[0].scope, 'play:main');
+  assert.equal(items[0].stage, 'pending');
+  assert.ok(items[0].night && !items[0].active && !items[0].network);
+  assert.deepEqual(service.cards('play:main', 'session').skills, []);
+  assert.equal(harness.calls.sent.length, 0);
+  await assert.rejects(call({ op: 'status', id: items[0].id }), /未开放/);
+});
+
+test('关闭线索、撤权、过期、复盘并发新线索和重启均不误发', async context => {
+  pinClock('21:40');
+  context.after(resetClock);
+  const policy = {};
+  const group = 'group:456';
+  let permitted = true;
+  let calls = 0;
+  const box = fixture(context, { allowed: key => key === 'play:main', groupAllowed: () => permitted, policy: () => policy,
+    mentor: () => async () => { calls++; await box.agent(clue, group); return { kind: 'skip' }; } });
+  await assert.rejects(box.agent(clue, group));
+  policy.clues = true;
+  await assert.rejects(box.agent(clue, group));
+  policy.groupClues = true;
+  await box.agent(clue, group);
+  permitted = false;
+  box.service.journal.reflect('night');
+  await box.service.idle();
+  assert.equal(calls, 0);
+  advanceClock(660000);
+  permitted = true;
+  box.service.journal.reflect('night');
+  await box.service.idle();
+  await box.restart();
+  box.service.journal.reflect('night');
+  await box.service.idle();
+  assert.equal(calls, 1);
+  assert.equal((await box.admin('list')).learning.waiting, 1);
+  advanceClock(8 * 86400000);
+  box.service.journal.reflect('later');
+  await box.service.idle();
+  assert.equal((await box.admin('list')).learning.total, 0);
+  assert.equal(calls, 1);
+});
+
+test('只有线索、明确建议、持续睡眠及低风险复核一起通过才能生成待审版', async context => {
+  for (const mode of ['counts', 'idea', 'wake', 'off', 'medium', 'revoked', 'network']) {
+    const policy = { ...automatic, autoStudy: mode !== 'off' };
+    const replies = [{ ...practice, practice: mode !== 'idea' }, plan, draft, { ...review, risk: mode === 'medium' ? 'medium' : 'low' }];
+    if (mode === 'network') {
+      const feed = { url: 'https://example.org/data', sample: '[]' };
+      const invalid = { ...draft, spec: { ...program, actions: { water: { ...program.actions.water, feed } } } };
+      replies.splice(2, 2, invalid, invalid);
+    }
+    let asleep = true;
+    const box = fixture(context, { policy: () => policy, programs: () => true, mentor: () => async () => {
+      if (mode === 'wake') asleep = false;
+      if (mode === 'revoked' && replies.length === 3) policy.clues = false;
+      return replies.shift();
+    } });
+    if (mode === 'counts') box.service.journal.observe(scope, 'qq_draw', false);
+    else await box.agent(clue);
+    box.service.journal.reflect('night', () => asleep);
+    await box.service.idle();
+    const result = await box.admin('list');
+    if (['medium', 'revoked', 'network'].includes(mode)) assert.equal(result.items[0].stage, 'failed', mode);
+    else {
+      assert.equal(result.ideas.length, 1, mode);
+      assert.equal(result.items.length, 0, mode);
+    }
+  }
+});
+
+test('自动改版保留旧版和进度；同夜及滚动一天限一次，待审不积压', async context => {
+  pinClock('21:40');
+  context.after(resetClock);
+  const replies = [plan, draft, review, { ...practice, kind: 'improve', target: 1 }, plan, draft, review, practice];
+  const box = fixture(context, { policy: () => automatic, mentor: () => async () => replies.shift() });
+  const first = await box.createVersion(learning);
+  await box.admin('publish', first);
+  await box.agent({ ...water, ref: await box.ref() });
+  advanceClock(86401000);
+  await box.agent(clue);
+  await box.agent(clue, 'play:main');
+  box.service.journal.reflect('night', () => true);
+  await box.service.idle();
+  await box.restart();
+  box.service.journal.reflect('night', () => true);
+  await box.service.idle();
+  const result = await box.admin('list');
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0].parent, first.id);
+  assert.equal(result.items[0].active, first.id);
+  assert.equal(result.items[0].stage, 'pending');
+  assert.equal(result.ideas[0].scope, 'play:main');
+  assert.equal((await box.agent({ op: 'inspect', ref: await box.ref() })).state.water, 8);
+  advanceClock(660000);
+  await box.agent(clue);
+  box.service.journal.reflect('later', () => true);
+  await box.service.idle();
+  assert.equal((await box.admin('list')).learning.waiting, 1);
 });
 
 test('夜间复盘只给 Opus 工具计数，重启不重发，自己选练习也必须审核', async context => {

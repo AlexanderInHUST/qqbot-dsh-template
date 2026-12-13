@@ -8,6 +8,17 @@ export function saveSocialConfig(body, { configFile, cfg, readConfigObject, atom
     : null;
   const current = fileV2 ?? {};
   const merged = { ...current, ...body };
+  if (body.workshop !== undefined) {
+    const patch = body.workshop;
+    merged.workshop = { ...current.workshop };
+    if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+      for (const [key, value] of Object.entries(patch)) {
+        if (['clues', 'groupClues', 'autoStudy', 'reflection', 'publicRead'].includes(key) && typeof value !== 'boolean') continue;
+        if (['scopes', 'domains'].includes(key) && !Array.isArray(value)) continue;
+        if (key !== '__proto__') merged.workshop[key] = value;
+      }
+    }
+  }
   for (const sub of ['tools', 'wake', 'send', 'wait', 'proactive', 'sticker', 'feedback', 'context']) {
     if (body[sub] !== undefined && (body[sub] === null || typeof body[sub] !== 'object' || Array.isArray(body[sub]))) {
       merged[sub] = current[sub] ?? {};
