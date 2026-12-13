@@ -1910,7 +1910,7 @@ button:active:not(:disabled) {
 
       </div></details>
       <details class="settings-group"><summary>技能工坊 · Opus 5.5 创作与应用审核</summary><div class="settings-content">
-        <p class="meta">工具开关中启用后，默认开放主人私聊和独立的自由时间。Opus 5.5 接收非私密目标，夜间根据工具次数和技能目录复盘，不发送聊天历史和应用存档。演练不写入进度，不访问真实数据源。</p>
+        <p class="meta">主人私聊和自由时间的技能、进度各自独立。开启学习线索后，Opus 5.5 夜间可结合通用难点、工具计数和技能目录复盘，不接收聊天记录和存档。夜间自动制作仅限离线草稿，必须手动批准才能用。演练不写入进度，不访问真实数据源。</p>
         <div class="row"><button type="button" id="workshopLoad">刷新任务</button><button type="button" id="workshopPrev" disabled>上一页</button><button type="button" id="workshopNext" disabled>下一页</button><span id="workshopStatus" role="status"></span></div>
         <div id="workshopItems"></div>
       </div></details>
@@ -3142,6 +3142,7 @@ function initWorkshop() {
     const title = document.createElement('summary');
     const active = item.active === item.id;
     title.textContent = `${item.title || '工坊任务'} · v${item.version} · ${active ? '当前使用' : stages[item.stage]} · ${item.scope}${item.program ? ' · Docker JS' : ''}${item.network ? ' · 联网' : ''}${item.risk ? ' · Opus ' + item.risk : ''}`;
+    if (item.night) title.textContent += ` · 夜间制作 ${item.night}`;
     const meta = document.createElement('p');
     meta.textContent = `${item.summary || ''} · ${item.id} · 演练 ${item.tests || 0} / 独立复核 ${item.heldOut || 0} 组 · 应用使用 ${item.uses} 次`;
     meta.style.overflowWrap = 'anywhere';
@@ -3235,6 +3236,8 @@ function initWorkshop() {
     previous.disabled = page === 0;
     next.disabled = !result.more;
     status.textContent = result.items.length ? `第 ${page + 1} 页` : '本页暂无任务';
+    const learning = result.learning;
+    if (learning) status.textContent += ` · 近 7 天 ${learning.total} 条线索，${learning.waiting} 条未处理 · 自动制作配置：${learning.autoStudy ? '开' : '关'}`;
   }
   document.getElementById('workshopLoad').onclick = () => load(0).catch(report);
   previous.onclick = () => load(page - 1).catch(report);

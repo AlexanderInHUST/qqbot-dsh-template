@@ -203,10 +203,12 @@ try {
       calls.push(body);
       if (body.op === 'publish') Object.assign(item, { active: item.id, stage: 'approved', revision: 1 });
       if (body.op === 'pause') Object.assign(item, { active: null, revision: 2 });
-      await route.fulfill({ json: { ok: true, grants, items: [item], artifact: { spec: { initial: { water: 0 }, actions: { water: {} } } }, state: { water: 1 } } });
+      await route.fulfill({ json: { ok: true, grants, items: [item], learning: { total: 3, waiting: 2, autoStudy: true },
+        artifact: { spec: { initial: { water: 0 }, actions: { water: {} } } }, state: { water: 1 } } });
     });
     try {
       await (await reveal('#workshopLoad')).click();
+      await page.locator('#workshopStatus').filter({ hasText: '3 条线索，2 条未处理' }).waitFor();
       const box = page.locator('#workshopItems');
       await box.locator('summary').click();
       assert.equal(await box.getByText('批准发布').count(), 0);

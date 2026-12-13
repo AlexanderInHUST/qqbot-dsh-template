@@ -165,7 +165,7 @@ index_outbox      (skill_id, generation, operation, completed_at)</pre>
       <div class="row"><h3>离线模拟 · 可执行技能数</h3><div class="choices" id="counts" role="group" aria-label="模拟可执行技能数量"><button aria-pressed="false">1</button><button aria-pressed="false">10</button><button aria-pressed="false">50</button><button aria-pressed="true">100</button><button aria-pressed="false">500</button><button aria-pressed="false">1000</button></div></div>
       <div class="grid two" aria-live="polite">
         <article><h3>每项都给模型一个独立工具</h3><div class="stamp" id="many-size"></div><div class="meter"><span id="many-bar"></span></div><div id="many-count"></div></article>
-        <article><h3>共用一个 qq_skill_run</h3><div class="stamp">24,266 字符</div><div class="meter"><span id="one-bar"></span></div><div>45 个 QQ 工具 · 含学习、查询、运行和状态管理，固定多 751 字符</div></article>
+        <article><h3>共用一个 qq_skill_run</h3><div class="stamp">24,706 字符</div><div class="meter"><span id="one-bar"></span></div><div>45 个 QQ 工具 · 含匿名线索、学习、查询、运行和状态管理，固定多 1,191 字符</div></article>
       </div>
       <p class="gap muted">基线 44 个 QQ 工具 / 23,515 字符。每项用相同的合成取色工具模板、不同编号模拟。只计算工具清单，未包括动态卡、返回值或其他服务；不代表真实 token、调用成功率、耗时或费用。复现：在 qq-bridge 下运行 <code>node scripts/capability-report.mjs --skills</code>。</p>
     </div>
@@ -250,11 +250,11 @@ choices('versions', index => { version = index + 1; render(); });
 function scale(index) {
   const count = Number(byId('counts').querySelectorAll('button')[index].textContent);
   const chars = 23515 + count * 232;
-  const max = Math.max(chars, 24266);
+  const max = Math.max(chars, 24706);
   byId('many-size').textContent = `${chars.toLocaleString('en-US')} 字符`;
   byId('many-count').textContent = `${count} 项技能 · ${44 + count} 个 QQ 工具 · 多 ${(chars - 23515).toLocaleString('en-US')} 字符`;
   byId('many-bar').style.width = `${100 * chars / max}%`;
-  byId('one-bar').style.width = `${100 * 24266 / max}%`;
+  byId('one-bar').style.width = `${100 * 24706 / max}%`;
 }
 choices('counts', scale);
 scale(3);

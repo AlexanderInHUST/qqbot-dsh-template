@@ -89,7 +89,7 @@
     "autoReplyCheckMs": 30000,
     "agentPreset": "qq-chat-v2",
     "provideRecommendations": true,
-    "workshop": { "publicRead": true, "reflection": true },
+    "workshop": { "publicRead": true, "reflection": true, "clues": false, "groupClues": false, "autoStudy": false },
     "tools": {
       "skills": false,
       "getPrompt": true,

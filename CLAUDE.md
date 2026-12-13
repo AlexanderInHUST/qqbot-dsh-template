@@ -68,6 +68,7 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
   - qq-chat-v2 的 `qqRole: chat` 从 `qq-bridge/src/capabilities/registry.js` 派生 SnowLuma 隐藏项（34 个原生同名、7 个旧项）。qq-play 整个隐藏 SnowLuma MCP，只保留 7 个原生 QQ 工具。qq-chat 只做黑话学习，不给原生和 SnowLuma QQ 工具。老别名只提示换名，不替模型重新执行。
   - `src/capabilities/domains/qq.js` 声明 43 个开关与副作用；`policy.js` 供原生、MCP、Bridge 和面板复用。新增工具先更新目录和契约测试。`cd qq-bridge && node scripts/capability-report.mjs` 在假配置下核对三个角色的 QQ 清单，`--json` 可导出。专业包对照只用于离线实验，不改线上清单。
   - 第 43 组是 `socialV2.tools.skills`（默认关）。启用后 `qq_skill_run` 默认只在主人私聊与自由时间各自可用；技能创作、夜间复盘、总结、修正和复核只调用已注册的 `aiohub-opus / claude-opus-5-5`，失败不回退。声明式应用与独立 Docker JS 程序人工发布，数据单独保存在 `state/workshop.sqlite`。见 `docs/SKILL-WORKSHOP.md`。
+    - `workshop.clues`、`groupClues` 和 `autoStudy` 需显式开启。群聊仅贡献固定选项的难点不授予工坊权限。夜间自动制作只接受 Opus 明确选中的离线低风险练习，仍须手动发布。
 - QQ 工具有两种：
   - 原生工具：能力表 src/qq-capabilities.js（一个工具一条：说明、参数、哪边能用、调桥接哪个接口），DSH 插件 plugins/qq-agent-presets/qq-native-tools.mjs 照它注册（preset 里 `qq-native-tools` 行，`config.side`）。两边都用（`config.side`）：
     - qq-play 默认 7 个：qq_mark_read、qq_set_mood、qq_send_message、qq_send_screenshot、qq_draw、qq_make_video、qq_send_meme，不填 key、token，发去哪写在 `to` 里；启用工坊后另有独立的 qq_skill_run；
