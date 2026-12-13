@@ -938,7 +938,7 @@ export function createWakePrompt(app) {
     const ctx = key === PLAY_KEY ? playWakeContextV2(reason) : { key, reason, st: getSocialV2State(key), play: false };
     let text = headSectionsV2(ctx);
     for (const sec of sectionsFor(ctx, 'tail')) text += (await sec.build(ctx)) || '';
-    return { text, snapshot: ctx.snapshot ?? null, reminderIds: ctx.reminderIds };
+    return { text: text.toWellFormed(), snapshot: ctx.snapshot ?? null, reminderIds: ctx.reminderIds };
   }
 
   // 她把要说的话直接写成了文字（没调 qq_send_message）：文字不会发到 QQ，对方什么也没收到。

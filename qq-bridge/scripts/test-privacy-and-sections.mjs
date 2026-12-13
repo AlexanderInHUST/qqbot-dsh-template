@@ -67,5 +67,11 @@ test('唤醒提示按登记的顺序拼；别的模块能加一段；整份带�
     const play = await h.composeWakePromptV2('play:main', 'proactiveCheck');
     assert.equal(play.snapshot, null);
     assert.match(play.text, /【自由时间】play:main/);
+    h.registerWakeSectionV2({ name: 'cut-emoji', order: 999, where: 'both', stage: 'tail', build: () => '整🐟半🐟'.slice(0, 5) });
+    for (const [key, reason] of [['play:main', 'proactiveCheck'], ['group:456', 'atMention']]) {
+      const result = await h.composeWakePromptV2(key, reason);
+      assert.ok(result.text.isWellFormed());
+      assert.ok(result.text.endsWith('整🐟半�'));
+    }
   } finally { await h.close(); }
 });
