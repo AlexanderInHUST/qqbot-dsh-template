@@ -2,6 +2,9 @@
 .env
 config/qq-bridge/config.json.bak*
 backups/
+tools/replay-eval/private/
+persona-*.json
+speech-*.json
 .first-login.txt
 config/qq-bridge/config.json
 # 迁移包（含全部密钥和 QQ 登录态）
@@ -11,4 +14,9 @@ __pycache__/
 # qq-bridge 本地跑测试用的依赖和运行期状态
 qq-bridge/node_modules/
 qq-bridge/state/
+qq-bridge/files/
+qq-bridge/scripts/privacy-rules.json
+*.sqlite*
+*.db-wal
+*.db-shm
 config/extras.json.bak*

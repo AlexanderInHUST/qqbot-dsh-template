@@ -297,8 +297,10 @@ test('另一边的浏览器工具也从工具清单里藏起来（hideOtherSide:
 
 test('hideTools 里的工具 MCP 连上后从清单里藏起来，执行时也拒绝', async () => {
   const { dir, yml } = readPreset('qq-chat-v2');
-  // preset 文件里真的列了（名字写错就藏不住，所以要和 mcp-snowluma-safe.js 注册的对得上）
-  const listed = [...yml.matchAll(/^\s+-\s+(mcp__[\w-]+__\w+)\s*$/gm)].map((m) => m[1]);
+  const { hiddenQqTools } = await import('../src/capabilities/registry.js');
+  const guard = yaml.load(yml).find(row => row.id === 'qq-tool-restrict').config;
+  assert.equal(guard.qqRole, 'chat');
+  const listed = hiddenQqTools(guard.qqRole);
   assert.ok(listed.includes('mcp__snowluma__qq_send_group_message'), 'qq-chat-v2 藏起 qq_send_group_message');
   const src = fs.readFileSync(path.join(ROOT, 'src', 'mcp-snowluma-safe.js'), 'utf8');
   for (const n of listed.filter((x) => x.startsWith('mcp__snowluma__'))) {

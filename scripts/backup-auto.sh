@@ -79,7 +79,7 @@ daily() {
   mkdir -p "$out.tmp" || { write_status daily fail "$BACKUP_DIR" "建不了目录"; return 1; }
   local ok=1
   vol_tar bridge-state "$out.tmp/bridge-state.tar.gz" || ok=0
-  vol_tar extras-state "$out.tmp/extras-state.tar.gz" || ok=0
+  sh scripts/backup-extras.sh "${PROJECT}_extras-state" >"$out.tmp/extras-state.tar.gz" || ok=0
   vol_tar yumei-files "$out.tmp/yumei-files.tar.gz" || ok=0
   vol_tar dsh-home "$out.tmp/dsh-home.tar.gz" --exclude=./attachments --exclude=./cache --exclude=./.pnpm-store || ok=0
   tar -czf "$out.tmp/config-and-roles.tar.gz" --exclude='config/qq-bridge/config.json.bak*' --exclude='config/extras.json.bak*' \
@@ -87,7 +87,11 @@ daily() {
   # 抽查：她的记忆、状态真在里面（先整份列出来再找，grep -q 提前退出会让 pipefail 误报）
   local list
   list="$(tar -tzf "$out.tmp/extras-state.tar.gz" 2>/dev/null)"
-  grep -qx '\./memory\.json' <<<"$list" || { say "extras-state 里没有 memory.json"; ok=0; }
+  if grep -qx '\./\.memory-sqlite-v1' <<<"$list"; then
+    grep -qx 'memory-core/memory\.db' <<<"$list" || { say "extras-state 里没有 SQLite 快照"; ok=0; }
+  else
+    grep -qx '\./memory\.json' <<<"$list" || { say "extras-state 里没有 memory.json"; ok=0; }
+  fi
   list="$(tar -tzf "$out.tmp/bridge-state.tar.gz" 2>/dev/null)"
   grep -q '^\./social-v2/' <<<"$list" || { say "bridge-state 里没有 social-v2/"; ok=0; }
   if [ "$ok" != 1 ]; then

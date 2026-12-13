@@ -280,6 +280,7 @@ export function createV2State(app) {
       socialV2.mood = raw?.mood && typeof raw.mood.text === 'string' && Number.isFinite(Number(raw.mood.at)) ? { text: raw.mood.text.slice(0, 20), why: String(raw.mood.why || '').slice(0, 60), at: Number(raw.mood.at), key: String(raw.mood.key || ''), source: raw.mood.source === 'auto' ? 'auto' : 'self', ...(raw.mood.source === 'auto' ? { valence: Number(raw.mood.valence) || 0, arousal: Number(raw.mood.arousal) || 0 } : {}) } : null;
       socialV2.life = loadLifeV2(raw?.life);
       socialV2.reminders = Array.isArray(raw?.reminders) ? raw.reminders.filter((r) => r && typeof r.key === 'string' && typeof r.note === 'string' && Number.isFinite(Number(r.due))).slice(-REMINDERS_MAX) : [];
+      socialV2.reminderHistory = Array.isArray(raw?.reminderHistory) ? raw.reminderHistory.slice(-200) : [];
       socialV2.sleptAt = Number(raw?.sleptAt) > 0 && Number(raw.sleptAt) <= Date.now() ? Number(raw.sleptAt) : 0;
       socialV2.sleptKey = String(raw?.sleptKey || '');
       socialV2.upLateAt = Number(raw?.upLateAt) > 0 && Number(raw.upLateAt) <= Date.now() ? Number(raw.upLateAt) : 0;
@@ -343,6 +344,7 @@ export function createV2State(app) {
             sendTimes: Array.isArray(val.sendTimes) ? val.sendTimes : [],
             stickerCollectTimes: Array.isArray(val.stickerCollectTimes) ? val.stickerCollectTimes : [],
             pendingWakeTimer: null,
+            deferredWake: typeof val.deferredWake?.reason === 'string' ? val.deferredWake : null,
             lastIncomingAt: Number(val.lastIncomingAt) || 0,
             playSeenSelfAt: Number(val.playSeenSelfAt) || 0,
             lastUnreadSeq: Number(val.lastUnreadSeq) || 0,
@@ -426,11 +428,13 @@ export function createV2State(app) {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     try {
       const obj = { paused: socialV2.paused, freeTimeHistory: socialV2.freeTimeHistory.slice(-20), readPages: (socialV2.readPages || []).slice(-READ_PAGES_MAX), selfAvatar: socialV2.selfAvatar, avatarDescs: socialV2.avatarDescs || {}, proactiveNextAt: socialV2.proactiveNextAt, playShares: (socialV2.playShares || []).slice(-100), mood: socialV2.mood, sleptAt: socialV2.sleptAt || 0, sleptKey: socialV2.sleptKey || '', upLateAt: socialV2.upLateAt || 0, playLog: (socialV2.playLog || []).slice(-PLAY_LOG_MAX), playStartedAt: socialV2.playStartedAt || 0, playEndedAt: socialV2.playEndedAt || 0, lastPlaySay: socialV2.lastPlaySay, replyGates: socialV2.replyGates, life: socialV2.life, reminders: (socialV2.reminders || []).slice(-REMINDERS_MAX), playSessions: (socialV2.playSessions || []).slice(-PLAY_SESSIONS_MAX), selfClaims: (socialV2.selfClaims || []).slice(-SELF_CLAIMS_MAX), notes: (socialV2.notes || []).slice(-60), playHold: socialV2.playHold || null, drawLog: (socialV2.drawLog || []).slice(-300), videoLog: (socialV2.videoLog || []).slice(-300), aliveAt: Date.now(), away: socialV2.away || null, gameRest: socialV2.gameRest || null, conversations: Object.create(null) };
+      obj.reminderHistory = socialV2.reminderHistory || [];
       for (const [key, st] of socialV2.conversations) {
         obj.conversations[key] = {
           wakeConfig: st.wakeConfig,
           recentMessages: st.recentMessages.slice(-200),
-          unread: st.unread.slice(-100),
+          unread: st.unread.slice(-Math.max(200, Number(cfg.socialV2?.context?.unreadLimit) || 30)),
+          deferredWake: st.deferredWake || null,
           lastWakeReason: st.lastWakeReason,
           lastAiReplyAt: st.lastAiReplyAt,
           lastActionAt: st.lastActionAt,

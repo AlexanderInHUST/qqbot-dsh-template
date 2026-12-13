@@ -9,7 +9,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { capabilitiesFor, capabilityEnabled, checkArgs, parametersOf } from '../../src/qq-capabilities.js'
-import { serializeModelData } from '../../src/qq-model-view.js'
+import { deliveryError, serializeModelData } from '../../src/qq-model-view.js'
 
 export const name = 'qq-native-tools'
 
@@ -57,6 +57,9 @@ const OUTPUT = {
 
 // 一边的工具定义（测试直接调它，指着测试里的桥接）。consoleToken 是函数：每次请求都重新读，令牌换了不用重启
 export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.error }) {
+  const active = capabilitiesFor(side).filter(cap => capabilityEnabled(cap, cfg))
+  const names = active.map(cap => cap.name).join(',')
+  let reportedAt = 0
   // 用 node:http 不用 fetch：qq_wait_for_messages 私聊里最多等 600 秒，fetch（undici）300 秒没回头就断（headersTimeout）
   function request(method, urlPath, { headers, payload, timeoutMs, signal }) {
     return new Promise((resolve, reject) => {
@@ -80,8 +83,10 @@ export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.er
     })
   }
 
-  async function bridge(method, urlPath, { sessionId, body, timeoutMs, signal }) {
+  async function bridge(method, urlPath, { sessionId, callId, body, timeoutMs, signal }) {
     const headers = { 'x-agent-call': '1', 'x-agent-session': sessionId }
+    if (Date.now() - reportedAt >= 300000) headers['x-qq-native-tools'] = names
+    if (callId != null && /^[\w.:-]{1,160}$/.test(String(callId))) headers['x-qq-call-id'] = String(callId)
     const token = consoleToken()
     if (token) headers['x-console-token'] = token
     let payload
@@ -92,9 +97,10 @@ export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.er
       headers.origin = base
     }
     const res = await request(method, urlPath, { headers, payload, timeoutMs, signal })
+    if (headers['x-qq-native-tools'] && res.status === 200) reportedAt = Date.now()
     let data = null
     try { data = JSON.parse(res.text) } catch {}
-    if (res.status < 200 || res.status >= 300) throw new Error(errorText(data?.error, `桥接 HTTP ${res.status}`))
+    if (res.status < 200 || res.status >= 300) throw new Error(deliveryError(data, errorText(data?.error, `桥接 HTTP ${res.status}`)))
     // 有的接口用 200 + {ok:false} 说业务失败（被拦、没发出去），不能当成功
     if (data && typeof data === 'object' && data.ok === false) throw new Error(errorText(data.error, '没说原因'))
     return data
@@ -114,7 +120,7 @@ export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.er
     return data.key
   }
 
-  return capabilitiesFor(side).filter((cap) => capabilityEnabled(cap, cfg)).map((cap) => ({
+  return active.map((cap) => ({
       name: cap.name,
       description: cap.description(cfg),
       parameters: parametersOf(cap, cfg),
@@ -129,7 +135,7 @@ export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.er
           args = rest
         }
         // DSH 不替原生工具查参数
-        const bad = checkArgs(cap, args)
+        const bad = checkArgs(cap, args, cfg)
         if (bad) throw new Error(`${cap.errorPrefix}${bad}`)
         const sessionId = String(exec?.agent?.id ?? '')
         if (!sessionId) throw new Error(`${cap.errorPrefix}不知道是哪个会话调的`)
@@ -139,7 +145,7 @@ export function nativeToolDefs({ side, cfg, base, consoleToken, log = console.er
             throw new Error(`${cap.name} 只管这个聊天（${key}），不用填 key；要现在去别处说一句用 qq_send_elsewhere，要别处的你以后去做用 qq_tell_myself，这里都做不到就照实说`)
           }
           const req = cap.call(args, { key })
-          const data = await bridge(req.method, req.path, { sessionId, body: req.body, timeoutMs: req.timeoutMs, signal: exec.signal })
+          const data = await bridge(req.method, req.path, { sessionId, callId: exec.callId, body: req.body, timeoutMs: req.timeoutMs, signal: exec.signal })
           return { text: serializeModelData(data) }
         } catch (error) {
           const message = error?.name === 'TimeoutError' ? '桥接太久没回' : error?.name === 'AbortError' ? '这一轮停了' : (error?.message ?? String(error))

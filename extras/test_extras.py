@@ -1,10 +1,13 @@
 """Unit tests for qqbot-extras. Run: python -m unittest test_extras (from the extras/ directory)."""
 
+import asyncio
 import datetime
+import glob
 import json
 import base64
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -36,6 +39,24 @@ def write(name, data):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_fold_does_not_replace_correction_during_generation(self):
+        import consolidate
+        first = memory.note('self', '周六去画画')['added']
+        second = memory.note('self', '一起画鲸鱼')['added']
+
+        def correct(prompt):
+            memory.update(first, '已改约周日下午')
+            return ['周六画鲸鱼']
+
+        with mock.patch.object(consolidate, '_llm', side_effect=correct):
+            result = consolidate._fold_group('self', memory.by_subject()['self'], 1)
+        self.assertIn('skipped', result)
+        self.assertEqual(memory.get(first)['text'], '已改约周日下午')
+        self.assertTrue(memory.get(second))
+        self.assertFalse({first, second} & {row['id'] for row in memory.archived()})
+        summary, = memory.fold('self', memory.by_subject()['self'], ['周日下午画鲸鱼'])
+        self.assertCountEqual(memory.get(summary)['from'], [first, second])
+
     def setUp(self):
         for f in ("memory.json",):
             p = os.path.join(TMP, f)
@@ -49,11 +70,26 @@ class MemoryTest(unittest.TestCase):
         rows = memory.recall(["qq:900000001", "group:123456"])
         self.assertEqual({r["subject"] for r in rows}, {"self", "qq:900000001"})
 
-    def test_near_duplicate_updates_instead_of_adding(self):
+    def test_only_exact_duplicate_updates(self):
         memory.note("qq:900000001", "喜欢吃甜的，尤其是舒芙蕾")
         r = memory.note("qq:900000001", "喜欢吃甜的，尤其是舒芙蕾蛋糕")
-        self.assertIn("updated", r)
-        self.assertEqual(len(memory.recall(["qq:900000001"])) - 0, 1)
+        self.assertIn("added", r)
+        same = memory.note("qq:900000001", "喜欢吃甜的，尤其是舒芙蕾蛋糕")
+        self.assertEqual(same["updated"], r["added"])
+        self.assertEqual(len(memory.recall(["qq:900000001"])), 2)
+
+    def test_distinct_promises_and_versioned_edit(self):
+        first = memory.note("self", "我答应小明周六晚上一起玩拼图")["added"]
+        second = memory.note("self", "我答应小红周六晚上一起玩拼图")["added"]
+        memory.update(first, "我答应小明周日晚上一起玩拼图")
+        self.assertIn("小红", memory.get(second)["text"])
+        versions = [store.load_json(path, {})["before"] for path in glob.glob(os.path.join(TMP, 'memory-versions/*.json'))]
+        self.assertEqual([row["text"] for row in versions if row["id"] == first], ["我答应小明周六晚上一起玩拼图"])
+
+    def test_same_rule_different_groups(self):
+        for key in ["group:123456", "group:654321"]:
+            memory.note("rules", "这个群不发图片", trusted=True, scope=[key])
+        self.assertEqual([row["scope"] for row in memory.entries_for(["rules"])], [["group:123456"], ["group:654321"]])
 
     def test_cap_evicts_most_faded(self):
         for t in ["在上海上班", "养了一只橘猫", "周末喜欢爬山"]:
@@ -75,9 +111,9 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(sorted(e["text"] for e in entries if e.get("kind") != "trait"),
                          ["推箱子学徒关和榜首一样步数", "答应小D推箱子推通了先喊他"])
         self.assertEqual(len([e for e in entries if e.get("kind") == "trait"]), 2)
-        # 差不多的一条还是两边一起找：同一句话说成 trait，把原来那条改成 trait，不另记一条
-        r = memory.note("self", "推箱子学徒关和榜首一样的步数", "digest:group:1100000003", trait=True)
+        r = memory.note("self", "推箱子学徒关和榜首一样步数", "digest:group:1100000003", trait=True)
         self.assertIn("updated", r)
+        self.assertEqual(sum(row.get("kind") == "trait" for row in memory.entries_for(["self"])), 2)
 
     def test_play_notes_are_a_separate_pool(self):
         write("extras.json", {"memory": {"maxSelf": 2, "maxLogs": 2}})
@@ -362,6 +398,105 @@ class OwnerRulesTest(unittest.TestCase):
             memory.note("rules", "第五条叮嘱：又是另一件事呀呀呀呀", trusted=True)
 
 
+class AssociationTest(unittest.TestCase):
+    key = 'private:111111'
+    other = 'private:222222'
+
+    def setUp(self):
+        import associations
+        import digest
+        self.engine = associations
+        self.digest = digest
+        write('extras.json', {'memory': {'associations': True, 'recallPerSubject': 1}})
+        write('bridge.json', {'ownerQQ': 111111, 'extraOwnerQQ': [222222]})
+        write('memory.json', {'entries': []})
+        self.episode = {'op': 'add', 'text': '两人笑称画歪的纸船是饺子号，鱼妹是船长', 'from': [1, 2],
+                        'privacy': {'level': 2, 'audience': 'source', 'use': 'reply'}}
+
+    def apply(self, episode, **kwargs):
+        return self.digest.apply({'episodes': [episode], 'rules': [], 'facts': []}, self.key, '111111',
+                                 {1: '111111', 2: '333333'}, {1, 2}, set(), {}, '333333',
+                                 line_ids={1: 'msg1', 2: 'msg2'}, line_time={1: 100, 2: 101}, **kwargs)
+
+    def test_episode_scope_correction_and_withdrawal(self):
+        self.apply(self.episode, dry_run=True)
+        self.assertNotIn('episodes', memory._load())
+        for refs in ([1], [2], [1, 3], [], [1, 2, '3']):
+            self.assertTrue(self.apply({**self.episode, 'from': refs})['rejected'])
+        self.assertTrue(self.apply({**self.episode, 'privacy': {}})['rejected'])
+        self.apply(self.episode)
+        self.apply(self.episode)
+        saved, = memory._load()['episodes']
+        self.assertEqual(len(saved['evidence']), 2)
+        self.assertEqual(memory.recall([], key=self.other, selected=[saved]), [])
+        self.assertEqual(memory.recall([], key=self.key, proactive=True, selected=[saved]), [])
+        self.assertEqual(memory.recall([], key=self.key), [])
+        self.assertEqual(memory.recall([], key=self.key, selected=[saved])[0]['kind'], 'episode')
+        correction = dict(self.episode, op='update', id=saved['id'], text='当时画的是帆船')
+        self.assertTrue(self.apply(correction, previous=[saved])['applied'])
+        self.assertFalse(memory.recall([], key=self.key, selected=[saved]))
+        self.assertTrue(self.apply(correction, previous=[saved])['rejected'])
+        updated = memory._load()['episodes']
+        self.assertEqual(updated[0]['text'], '当时画的是帆船')
+        self.apply({'op': 'delete', 'id': saved['id'], 'from': [1]}, previous=updated)
+        self.assertFalse(memory._load()['episodes'])
+
+    def test_semantic_pick_promotes_only_eligible_current_snapshot(self):
+        self.apply(self.episode)
+        target = memory.note('self', '星期天下午一起画鲸鱼', self.key)['added']
+        memory.note('self', '刚玩了拼图', self.key)
+        memory.note('self', '另一窗口的事', self.other)
+        memory.note('self', '不要再说', self.key, privacy=self.engine.discretion.sealed())
+        age(memory, '星期天下午一起画鲸鱼', 4)
+        question = '船长，啥时候拿笔涂海里的大个子呀'
+        complete = mock.Mock(return_value='{"pick":"M3"}')
+        picks = self.engine.select(self.key, question, complete)
+        prompt = complete.call_args.args[0]
+        self.assertNotIn('另一窗口', prompt)
+        self.assertNotIn('不要再说', prompt)
+        self.assertNotIn('msg1', prompt)
+        self.assertNotEqual(memory.recall([], question, key=self.key)[0]['id'], target)
+        rows = memory.recall([], question, self.key, selected=picks)
+        self.assertEqual(rows[0]['id'], target)
+        self.assertEqual(len(rows), 1)
+        memory.update(target, '安排已经取消')
+        self.assertNotIn('星期天', str(memory.recall([], question, self.key, selected=picks)))
+        for raw in ('{"pick":[true]}', '{"pick":"M0"}', '{"pick":"M999"}', '[]'):
+            self.assertFalse(self.engine.select(self.key, question, mock.Mock(return_value=raw)))
+        for key in ('group:111111', 'private:444444', None):
+            self.assertFalse(self.engine.select(key, question, complete))
+        complete.assert_called_once()
+
+    def test_only_fresh_human_words_refresh(self):
+        text = '周日下午一起画鲸鱼'
+        target = memory.note('self', text, self.key)['added']
+        memory.recall([], text, self.key, incoming='好呀')
+        self.assertEqual(memory.get(target)['hits'], 0)
+        memory.recall([], text, self.key, incoming=text)
+        self.assertEqual(memory.get(target)['hits'], 1)
+
+    def test_digest_to_recall_and_timeout(self):
+        import server
+        messages = [{'message_id': index, 'user_id': uid, 'time': 100 + index, 'raw_message': text}
+                    for index, uid, text in [(1, '111111', '咱们的纸船像饺子，叫饺子号吧'), (2, '333333', '我是船长！')]]
+        result = {'episodes': [self.episode], 'facts': [{'op': 'add', 'subject': 'self', 'basis': '共同见证',
+                                                      'text': '一起画了船', 'from': [1, 2]}]}
+        with mock.patch.object(self.digest, '_bot_id', return_value='333333'), \
+             mock.patch('consolidate.digest_complete', return_value=json.dumps(result)) as model:
+            self.digest.digest(self.key, [], messages)
+        self.assertIn('episodes', model.call_args.args[0])
+        request = mock.Mock(json=mock.AsyncMock(return_value={'key': self.key, 'incoming': '船长呢？'}))
+        with mock.patch('consolidate.complete', side_effect=[TimeoutError(), '{"pick":"M1"}']):
+            basic = json.loads(asyncio.run(server.recall_http(request)).body)['entries']
+            richer = json.loads(asyncio.run(server.recall_http(request)).body)['entries']
+        self.assertEqual(basic[0]['basis'], '共同见证')
+        self.assertEqual(len(basic), 1)
+        self.assertEqual(richer[-1]['kind'], 'episode')
+        self.assertNotIn('evidence', str(richer))
+        write('extras.json', {'memory': {'associations': False}})
+        self.assertFalse(self.engine.select(self.key, '船长', self.fail))
+
+
 class DigestTest(unittest.TestCase):
     OWNER, BOT, OTHER = "900000001", "1000000000", "222222"
 
@@ -400,6 +535,9 @@ class DigestTest(unittest.TestCase):
         self.assertIn("【主人】", prompt)
         rules = [r["text"] for r in memory.recall([]) if r["subject"] == "rules"]
         self.assertEqual(rules, ["主人提醒：大群里的人爱拱火，要守住底线"])
+        self.assertEqual(memory.entries_for(["rules"])[0]["evidence"], [
+            {"key": "group:123456", "speaker": self.OWNER, "messageId": "1", "time": now}])
+        self.assertNotIn("evidence", memory.recall([])[0])
         facts = [r["text"] for r in memory.recall(["qq:222222", "qq:999999"]) if r["subject"].startswith("qq:")]
         self.assertEqual(facts, ["他老想让你叫他老公，你没理"])
         self.assertEqual(len(result["group:123456"]["rejected"]), 3)
@@ -407,6 +545,17 @@ class DigestTest(unittest.TestCase):
         result, llm = self.run_digest(msgs, reply)
         self.assertEqual(result, {})
         llm.assert_not_called()
+
+    def test_stale_edit_cannot_overwrite_a_correction(self):
+        subject = "qq:222222"
+        mid = memory.note(subject, "周日回家", "digest:group:123456")["added"]
+        before = memory.get(mid)
+        memory.update(mid, "周二回家", "digest:private:222222")
+        ops = {"rules": [], "facts": [{"op": "update", "id": mid, "text": "周一回家", "from": [1]}]}
+        result = self.digest.apply(ops, "group:123456", self.OWNER, {1: self.OTHER}, {1}, {subject}, {mid: before}, self.BOT)
+        self.assertEqual(len(result["rejected"]), 1)
+        self.assertEqual(memory.get(mid)["text"], "周二回家")
+        self.assertFalse(memory.shown_in(memory.get(mid), "group:123456", set()))
 
     def test_waits_for_quiet_and_owner_can_retract(self):
         now = time.time()
@@ -554,6 +703,32 @@ class DigestNotifyTest(unittest.TestCase):
             return []
         self.assertEqual(self.tick(11 * 60, fetch), 1)
         self.assertEqual(self.pending()["group:123456"]["count"], 1)
+
+    def test_owner_during_fetch_keeps_priority(self):
+        key = "group:123456"
+        self.digest.notify(key, self.OWNER, now=self.t0)
+        def fetch(key, since):
+            self.digest.notify(key, self.OWNER, now=self.t0 + 660)
+            return []
+        self.assertEqual(self.tick(660, fetch), 1)
+        self.assertEqual(self.tick(1320), 1)
+
+    def test_large_batch_and_stalled_page(self):
+        key = "group:123456"
+        history = [dict(message_id=index, time=self.t0-2000+index, user_id=2) for index in range(1, 1101)]
+        def page(action, body):
+            end = body.get("message_id", len(history))
+            return {"messages": history[max(0,end-100):end]}
+        seen = []
+        def collect(key, old, new):
+            seen.extend(row["message_id"] for row in new)
+        with mock.patch("digest._onebot", return_value={"messages": history[-100:]}):
+            self.assertEqual(self.digest.run_key(key, self.digest._cfg(), self.t0, True)[0], "failed")
+        with mock.patch("digest._onebot", side_effect=page), mock.patch("digest.digest", side_effect=collect):
+            for iteration in range(3):
+                status, _ = self.digest.run_key(key, self.digest._cfg(), self.t0, True)
+            self.assertEqual(status, "done")
+        self.assertEqual(seen, list(range(1, 1101)))
 
 class TelegramTest(unittest.TestCase):
     def setUp(self):
@@ -960,6 +1135,20 @@ def fact_ids(prompt):
 
 
 class PeopleTest(unittest.TestCase):
+    def test_fact_arriving_during_review_is_pending(self):
+        import people
+        subject = 'qq:222222'
+        people.save_items(subject, [], 'review')
+        memory.note(subject, '喜欢打篮球')
+        people.bump([subject])
+        def complete(prompt):
+            memory.note(subject, '周末约好爬山')
+            people.bump([subject])
+            return '{"ops":[]}'
+        people.rewrite(subject, complete, review=True)
+        self.assertEqual(people.get(subject)['pending'], 1)
+        self.assertTrue(people.needs_review(people.get(subject)))
+
     def setUp(self):
         import people
         self.people = people
@@ -1682,6 +1871,10 @@ class SelfProfileTest(unittest.TestCase):
         write("extras.json", {})
         write("bridge.json", {"ownerQQ": "900000001", "homeGroups": ["1100000001"], "ownerTitles": {"900000001": "爸爸"}})
 
+    def events(self):
+        return [{"id": f"e{index}", "events": {f"root{index}": (datetime.date.today() - datetime.timedelta(days=index)).isoformat()}}
+                for index in range(3)]
+
     def born(self, days_ago):
         import selfprofile
         db = selfprofile._load()
@@ -1732,12 +1925,16 @@ class SelfProfileTest(unittest.TestCase):
         ops = [{"op": "grow", "id": trait["id"], "text": "完全变成了一个冷静的大人"},
                {"op": "delete", "id": trait["id"]},
                {"op": "grow", "id": trait["id"], "text": "爱撒娇、小狡猾：想要什么会先讲个理由，不行再软磨硬泡，“就一局嘛”。"}]
-        applied, rejected = selfprofile.apply_ops(db, ops, [], cfg, now, names=["阿明"])
+        for operation in ops:
+            operation["from"] = ["e0", "e1"]
+        reviewed, refused = selfprofile.review_ops(db, ops, self.events(), lambda prompt: '{"approved":[1,2]}')
+        self.assertEqual(refused[0][0], ops[0])
+        applied, rejected = selfprofile.apply_ops(db, reviewed, self.events(), cfg, now, names=['阿明'])
         self.assertEqual([c["op"] for c in applied], ["grow"])
-        self.assertEqual(len(rejected), 2)
+        self.assertEqual(len(rejected), 1)
         self.assertGreater(trait["age"], 8.4)
         # just grew: no second grow this soon
-        applied, rejected = selfprofile.apply_ops(db, ops[2:], [], cfg, now, names=[])
+        applied, rejected = selfprofile.apply_ops(db, ops[2:], self.events(), cfg, now, names=[])
         self.assertFalse(applied)
 
     def test_owner_edit_takes_no_weekly_slot(self):
@@ -1772,10 +1969,13 @@ class SelfProfileTest(unittest.TestCase):
         like = next(it for it in db["items"] if it["sec"] == "喜欢")
         self.assertIsNone(selfprofile._bad_text("好" * 500, "喜欢", cfg, []))
         self.assertEqual(selfprofile._bad_text("好" * 501, "喜欢", cfg, []), "太长（501 字）")
-        # 2026-12-01: no writing up her own reactions on the card
-        self.assertIn("反应", selfprofile._bad_text("末日视频，看到最后眼睛湿湿的", "兴趣", cfg, []))
-        self.assertIn("反应", selfprofile._bad_text("AI 守着等人的故事，心里软软的", "兴趣", cfg, []))
-        self.assertIsNone(selfprofile._bad_text("AI 守着等人的故事，看了会难过", "兴趣", cfg, []))
+        ops = [{'op': 'add', 'sec': '兴趣', 'text': text} for text in ['末日视频，看到最后眼睛湿湿的',
+               'AI 守着等人的故事，心里软软的', 'AI 守着等人的故事，看了会难过']]
+        review = mock.Mock(return_value='{"approved":[2]}')
+        self.assertEqual(selfprofile.review_ops(db, ops, [], review)[0], ops[2:])
+        self.assertIn('身体或内心反应', review.call_args.args[0])
+        with self.assertRaises(ValueError):
+            selfprofile.review_ops(db, ops, [], lambda prompt: '{"approved":[true]}')
         rows = [it for it in db["items"] if it["sec"] == "喜欢"]
         self.assertNotIn("\n", selfprofile._bullets(rows, "喜欢"))  # short ones stay on one line as before
         like["text"] = "慢慢想的小游戏，" + "越难越想自己琢磨出来，" * 5
@@ -1795,7 +1995,7 @@ class SelfProfileTest(unittest.TestCase):
         self.assertIn("精简：这次不用", prompt)
         self.assertIn("不是旧的后面加一截", prompt)
         game = next(it for it in db["items"] if it["sec"] == "兴趣")
-        ev = [{"id": f"e{i}", "date": (datetime.date.today() - datetime.timedelta(days=i)).isoformat()} for i in range(3)]
+        ev = self.events()
         add = {"op": "add", "sec": "兴趣", "text": "数独和拼图", "from": ["e0", "e1", "e2"]}
         trim = {"op": "trim", "id": game["id"], "text": "网页小游戏，爱冒险"}
         applied, rejected = selfprofile.apply_ops(db, [trim], ev, cfg, now, names=[])
@@ -1805,9 +2005,11 @@ class SelfProfileTest(unittest.TestCase):
         applied, rejected = selfprofile.apply_ops(db, [dict(add, text="数独，一格一格推出来")], ev, cfg, now, names=[])
         self.assertIn("加起来会有 22 字", rejected[0][1])
         made_up = dict(trim, text="网页小游戏，打怪兽")
-        applied, rejected = selfprofile.apply_ops(db, [add, made_up, trim], ev, cfg, now, names=[])
+        reviewed, refused = selfprofile.review_ops(db, [add, made_up, trim], ev, lambda prompt: '{"approved":[0,2]}')
+        applied, rejected = selfprofile.apply_ops(db, reviewed, ev, cfg, now, names=[])
         self.assertEqual([c["op"] for c in applied], ["trim", "add"], "trims go first so the add fits")
-        self.assertIn("不能写进原来没有的东西", rejected[0][1])
+        self.assertEqual(refused[0][0], made_up)
+        self.assertFalse(rejected)
         self.assertEqual(game["text"], "网页小游戏，爱冒险")
         db["changes"] = [{"time": now, **c} for c in applied]
         self.assertEqual(selfprofile._limits(db, cfg, now, 8.5)["free"], 1, "a trim doesn't use up the week")
@@ -1830,7 +2032,7 @@ class SelfProfileTest(unittest.TestCase):
         import selfprofile
         selfprofile.seed(self.SMALL)
         db, cfg, now = selfprofile._load(), selfprofile._cfg(), time.time()
-        ev = [{"id": f"e{i}", "date": (datetime.date.today() - datetime.timedelta(days=i)).isoformat()} for i in range(3)]
+        ev = self.events()
         add = {"op": "add", "sec": "兴趣", "text": "做菜的视频，看人一步步做出好吃的", "from": ["e0", "e1"]}
         applied, rejected = selfprofile.apply_ops(db, [add], ev, cfg, now, names=[])
         self.assertFalse(applied)
@@ -1872,15 +2074,82 @@ class SelfProfileTest(unittest.TestCase):
         selfprofile.seed(self.SMALL)
         self.born(200)
         trait = next(it for it in selfprofile._load()["items"] if it["sec"] == "性格")
-        reply = json.dumps({"ops": [{"op": "grow", "id": trait["id"],
+        for index, text in enumerate(["想再试一次，先说了自己的理由", "想多玩一局，解释了为什么"]):
+            with mock.patch("memory.time.time", return_value=time.time() - index * 86400):
+                memory.note("self", text, "play:main")
+        ids = [row["id"] for row in selfprofile._evidence(selfprofile._cfg(), time.time()) if row["events"]]
+        reply = json.dumps({"ops": [{"op": "grow", "id": trait["id"], "from": ids,
                                      "text": "爱撒娇、小狡猾：想要什么会先讲个理由，不行再软磨硬泡，“就一局嘛”。"}]}, ensure_ascii=False)
-        r = selfprofile.evolve(lambda prompt: reply)
-        self.assertEqual(len(r["applied"]), 1)
+        before = selfprofile._load()
+        def complete(prompt):
+            return '{"approved":[0]}' if prompt.startswith('独立复核') else reply
+        with self.assertRaises(ValueError):
+            selfprofile.evolve(lambda prompt: reply)
+        selfprofile.evolve(complete, dry_run=True)
+        self.assertEqual(selfprofile._load(), before)
+        r = selfprofile.evolve(complete)
+        self.assertFalse(r["applied"])
+        self.assertEqual(selfprofile._load()["items"], before["items"])
+        proposal = r["proposed"][0]
+        self.assertFalse(selfprofile.evolve(complete)["proposed"])
+        selfprofile.decide(proposal["id"], "approve", proposal["revision"])
+        with self.assertRaises(ValueError):
+            selfprofile.decide(proposal["id"], "approve", proposal["revision"])
         db = selfprofile._load()
         self.assertEqual(len(db["versions"]), 1)
         self.assertIn("先讲个理由", next(it for it in db["items"] if it["id"] == trait["id"])["text"])
         self.assertTrue(selfprofile.rollback()["ok"])
         self.assertNotIn("先讲个理由", next(it for it in selfprofile._load()["items"] if it["id"] == trait["id"])["text"])
+
+    def test_derivatives_and_legacy_are_not_independent(self):
+        import selfprofile
+        memory.note("self", "在玩数独", "play:main")
+        entry = memory.entries_for(["self"])[0]
+        days = [day for row in self.events() for day in row["events"].values()]
+        memory.put_theme("最近很喜欢数独", days, [entry["id"]])
+        evidence = {row["id"]: row for row in selfprofile._evidence(selfprofile._cfg(), time.time())}
+        evidence["legacy"] = {"date": days[2]}
+        self.assertEqual(selfprofile._evidence_days(list(evidence), evidence), days[:1])
+        memory.update(entry["id"], "那天其实是在看别人玩数独")
+        updated = selfprofile._evidence(selfprofile._cfg(), time.time())
+        self.assertFalse(any(row["events"] for row in updated))
+
+    def test_revert_cannot_overwrite_a_later_edit(self):
+        import selfprofile
+        selfprofile.seed(self.SMALL)
+        self.born(200)
+        like = next(item for item in selfprofile._load()["items"] if item["sec"] == "喜欢")
+        reply = json.dumps({"ops": [{"op": "fade", "id": like["id"], "text": "以前很爱堆雪人"}]})
+        proposal = selfprofile.evolve(mock.Mock(side_effect=[reply, '{"approved":[0]}']))['proposed'][0]
+        selfprofile.decide(proposal["id"], "approve", proposal["revision"])
+        db = selfprofile._load()
+        selfprofile._item(db, like["id"])["text"] = "手动订正过的文字"
+        store.save_json(selfprofile.PATH, db)
+        with self.assertRaisesRegex(ValueError, "不能覆盖"):
+            selfprofile.decide(proposal["id"], "revert", selfprofile.view()["revision"])
+        self.assertEqual(selfprofile._load(), db)
+
+    def test_concurrent_change_and_rejection(self):
+        import selfprofile
+        selfprofile.seed(self.SMALL)
+        self.born(200)
+        db = selfprofile._load()
+        like = next(item for item in db["items"] if item["sec"] == "喜欢")
+        reply = json.dumps({"ops": [{"op": "fade", "id": like["id"], "text": "以前很爱堆雪人"}]})
+
+        def during_generation(prompt):
+            if prompt.startswith('独立复核'):
+                return '{"approved":[0]}'
+            like["text"] = "改过了"
+            store.save_json(selfprofile.PATH, db)
+            return reply
+
+        self.assertIn("变更", selfprofile.evolve(during_generation)["skipped"])
+        proposal = selfprofile.evolve(mock.Mock(side_effect=[reply, '{"approved":[0]}']))['proposed'][0]
+        with self.assertRaises(ValueError):
+            selfprofile.decide(proposal["id"], "approve", "stale")
+        selfprofile.decide(proposal["id"], "reject", proposal["revision"])
+        self.assertEqual(selfprofile._load()["items"], db["items"])
 
     def test_she_notices_likes_and_interests_not_growing_up(self):
         import selfprofile
@@ -1898,19 +2167,26 @@ class SelfProfileTest(unittest.TestCase):
         ids = [e["id"] for e in selfprofile._evidence(selfprofile._cfg(), time.time())]
         reply = json.dumps({"ops": [
             {"op": "grow", "id": trait["id"], "text": "爱撒娇、小狡猾：想要什么会先讲个理由，不行再软磨硬泡，“就一局嘛”。",
-             "notice": "你发现自己长大了"},
+             "notice": "你发现自己长大了", "from": ids},
             {"op": "add", "sec": "兴趣", "text": "数独，一格一格推出来", "from": ids, "notice": "你发现自己最近老想做数独"},
             {"op": "fade", "id": like["id"], "text": "以前很爱堆雪人，最近没那么着迷了", "notice": "阿明说你不爱堆雪人了"},
         ]}, ensure_ascii=False)
         with mock.patch("selfprofile._names", return_value=["阿明"]):
-            r = selfprofile.evolve(lambda prompt: reply)
-        self.assertEqual([c["op"] for c in r["applied"]], ["grow", "add", "fade"])
-        self.assertNotIn("notice", r["applied"][0], "growing older stays unsaid")
+            r = selfprofile.evolve(mock.Mock(side_effect=[reply, '{"approved":[0,1,2]}']))
+            self.assertEqual([row["change"]["op"] for row in r["proposed"]], ["grow", "add", "fade"])
+            self.assertEqual(selfprofile.render()["notices"], [])
+            for row in r["proposed"]:
+                selfprofile.decide(row["id"], "approve", selfprofile.view()["revision"])
+        self.assertNotIn("notice", r["proposed"][0]["change"], "growing older stays unsaid")
         out = selfprofile.render()
         self.assertEqual([n["text"] for n in out["notices"]],
                          ["你发现：以前很爱堆雪人，最近没那么着迷了", "你发现自己最近老想做数独"],
                          "the model's line when fine, the item itself when it names someone")
-        self.assertTrue(selfprofile.rollback()["ok"])
+        for index in [0, 2, 1]:
+            selfprofile.decide(r["proposed"][index]["id"], "revert", selfprofile.view()["revision"])
+            if index == 0:
+                self.assertEqual(selfprofile.render()["notices"], out["notices"])
+        self.assertEqual(selfprofile._load()["items"], db["items"])
         self.assertEqual(selfprofile.render()["notices"], [], "rolled back: nothing to notice")
         write("extras.json", {"selfProfile": {"noticeDays": 0}})
         self.assertEqual(selfprofile.render()["notices"], [])
@@ -2207,6 +2483,21 @@ class MemoryArchiveTest(unittest.TestCase):
     def tearDown(self):  # 别的测试跑 consolidate.run_once 时不该看到这里留下的见闻、视频、卡
         reset("memory.json", "memory-archive.json", "themes-night.json", "figures.json", "bili-watched.json", "people.json")
 
+    def test_archive_overflow_preserves_original_and_fails_closed(self):
+        write("extras.json", {"memory": {"archiveMax": 1}})
+        first = memory.note("self", "我在学画云朵")["added"]
+        second = memory.note("self", "我在学画海浪")["added"]
+        memory.archive([first], "faded")
+        with mock.patch("memory.save_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            memory.archive([second], "faded")
+        self.assertEqual(memory.archived()[0]["id"], first)
+        self.assertIsNotNone(memory.get(second))
+        memory.archive([second], "faded")
+        cold = [row for path in glob.glob(os.path.join(TMP, "memory-cold/*.json"))
+                for row in store.load_json(path, {})["entries"]]
+        self.assertIn(first, [row["id"] for row in cold])
+        self.assertEqual([row["id"] for row in memory.archived()], [second])
+
     def test_archive_and_add_archived(self):
         memory.note("self", "鱼妹的头发是粉色的", "digest:group:1100000001")
         memory.note("rules", "别发链接", "digest:private:900000001", trusted=True)
@@ -2432,6 +2723,22 @@ class FiguresTest(unittest.TestCase):
         self.assertEqual(self.f.pick("Claude 写代码挺快", "private:900000001", ask=slow), [])  # 没问成当不是
         self.assertEqual(self.f.pick("今天吃什么", "group:1100000001", ask=yes), [])
 
+    def test_fuzzy_checks_overlap_but_keep_priority_and_card_budget(self):
+        card = self.card()
+        figures = {name: dict(card, id=name, name=name + '娘', aliases=[], fuzzy=[name])
+                   for name in ['松子', '杏仁', '栗子']}
+        write('figures.json', {'figures': figures})
+        together = threading.Barrier(2, timeout=2)
+
+        def confirm(prompt, timeout):
+            together.wait()
+            return '是'
+
+        ask = mock.Mock(side_effect=confirm)
+        result = self.f.pick('松子杏仁栗子', ask=ask)
+        self.assertEqual([row['id'] for row in result], ['栗子', '杏仁'])
+        self.assertEqual(ask.call_count, 2)
+
     def test_annotate_uses_exact_names_only(self):
         self.card()
         self.assertIn("Claude娘", self.f.annotate("【Claude娘】学做饭", "某UP主"))
@@ -2563,6 +2870,149 @@ class FiguresTest(unittest.TestCase):
         r, _ = self.night([{"op": "update", "id": "fclaude", "sections": {"最近": "又出新视频了。"}, "from": [a]}])
         self.assertIn("fclaude", self.f.all_figures())
         self.assertEqual(self.f._load()["faded"], {})
+
+
+class DiscretionTest(unittest.TestCase):
+    here = 'private:111111'
+    there = 'group:123456'
+    private = {'level': 3, 'audience': [here], 'use': 'reply'}
+    public = {'level': 0, 'audience': '*', 'use': 'share'}
+
+    def setUp(self):
+        reset('memory.json', 'memory-archive.json', 'people.json', 'milestones.json')
+        write('extras.json', {'people': {'enabled': False}, 'memory': {'digest': {'verify': False}}})
+        write('bridge.json', {'socialV2': {'memoryPrivacy': {'enabled': True}},
+                              'allow': {'private': [111111], 'groups': [123456]}})
+        self.addCleanup(reset, 'bridge.json', 'extras.json', 'memory.json', 'memory-archive.json', 'people.json', 'milestones.json')
+
+    def test_same_words_different_context(self):
+        import digest
+        text = '我下个月去杭州'
+        for context, scope, level, use in [('这是公开的行程', 'public', 0, 'share'), ('还没跟大家讲', 'source', 3, 'reply')]:
+            reset('memory.json')
+            msgs = [DigestTest.msg(self, '111111', line, time.time(), index) for index, line in enumerate([context, text], 1)]
+            reply = {'facts': [{'op': 'add', 'subject': 'qq:111111', 'text': text, 'from': [2],
+                                'privacy': {'level': level, 'audience': scope, 'use': use}}]}
+            with mock.patch('digest._bot_id', return_value='999999'), mock.patch(
+                    'consolidate.digest_complete', return_value=json.dumps(reply)) as model:
+                result = digest.digest(self.here, [], msgs)
+            self.assertTrue(result['applied'], result)
+            self.assertIn(context, model.call_args.args[0])
+            self.assertIn('privacy', model.call_args.args[0])
+            self.assertEqual(bool(memory.recall(['qq:111111'], key=self.there)), scope == 'public')
+            self.assertEqual(bool(memory.recall(['qq:111111'], key=self.here, proactive=True)), use == 'share')
+            self.assertTrue(memory.recall(['qq:111111'], key=self.here))
+
+    def test_no_guessing_or_rewriting_legacy(self):
+        import discretion
+        old = memory.note('self', '旧日约定', self.here)['added']
+        memory.note('self', '不明来源')
+        before = memory.get(old)
+        self.assertEqual([row['text'] for row in memory.recall([], key=self.here)], ['旧日约定'])
+        self.assertEqual(memory.recall([], key=self.there), [])
+        self.assertEqual(memory.recall([], key=self.here, proactive=True), [])
+        self.assertEqual(memory.get(old), before)
+        for value in [None, {}, {'level': True, 'audience': 'public', 'use': 'share'},
+                      {'level': 3, 'audience': 'public', 'use': 'reply'}, {'level': 4, 'audience': 'source', 'use': 'share'}]:
+            decision = discretion.decision({'privacy': value}, self.here, {}, set(), '999999')
+            self.assertFalse(discretion.permits({'privacy': decision}, self.here))
+        memory.note('self', '旧日约定', self.here, privacy=discretion.sealed())
+        self.assertEqual(memory.recall([], key=self.here), [])
+
+    def test_grant_and_revoke_also_affect_cards(self):
+        import discretion
+        import people
+        op = {'subject': 'qq:111111', 'from': [2], 'privacy': {'level': 2, 'audience': 'source', 'use': 'reply',
+              'grants': [{'line': 2, 'to': self.there}, {'line': 2, 'to': 'group:888888'}]}}
+        for speaker, rows in [('111111', set()), ('222222', {2}), ('999999', {2}), ('111111', {2})]:
+            label = discretion.decision(op, self.here, {2: speaker}, rows, '999999')
+            self.assertEqual(self.there in label['audience'], bool(rows) and speaker == '111111')
+            self.assertNotIn('group:888888', label['audience'])
+        subject = op['subject']
+        fid = memory.note(subject, '喜欢登山', self.here, privacy=label)['added']
+        people.rewrite(subject, lambda prompt: json.dumps({'ops': [{'op': 'add', 'sec': '了解', 'text': '爱爬山', 'from': [fid]}]}))
+        self.assertTrue(people.pick([subject], [], '', key=self.there))
+        self.assertFalse(people.pick([subject], [], '', key=self.there, proactive=True))
+        memory.update(fid, '喜欢登山', self.here, privacy=self.private)
+        self.assertFalse(people.pick([subject], [], '', key=self.there))
+        self.assertTrue(people.pick([subject], [], '', key=self.here))
+        self.assertFalse(people.cast([subject], self.here)[0]['card'])
+
+    def test_partition_prompts_and_summary(self):
+        import consolidate
+        import people
+        subject = 'qq:111111'
+        for text, policy in [('私下约定', self.private), ('公开获奖', self.public)]:
+            memory.note(subject, text, self.here, privacy=policy)
+            memory.note('self', text, self.here, privacy=policy)
+            memory.note('self', text + '补充', self.here, privacy=policy)
+        model = mock.Mock(return_value='{"ops":[]}')
+        people.rewrite(subject, model)
+        with mock.patch('consolidate.night_complete', return_value='["印象"]') as summarizer:
+            consolidate._fold('self', memory.entries_for(['self']), 1)
+        for service in (model, summarizer):
+            self.assertEqual(service.call_count, 2)
+            for call in service.call_args_list:
+                self.assertNotEqual('私下约定' in call.args[0], '公开获奖' in call.args[0])
+        self.assertEqual(len(memory.recall([], key=self.there)), 1)
+        self.assertEqual(len(memory.recall([], key=self.here)), 2)
+
+    def test_proactive_isolated_prompts(self):
+        import life
+        memory.note('self', '只供回应', self.here, interest=2, privacy=self.private)
+        memory.note('self', '限原处分享', self.here, interest=2, privacy={'level': 1, 'audience': [self.here], 'use': 'share'})
+        model = mock.Mock(return_value='{"thoughts":[]}')
+        life.think({'targets': [{'key': self.here, 'lastLines': ['聊天原文']}, {'key': self.there}],
+                    'mood': '私下心情', 'plan': ['私人计划']}, model)
+        prompts = [call.args[0] for call in model.call_args_list]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('限原处分享', prompts[0])
+        self.assertNotIn('限原处分享', prompts[1])
+        for prompt in prompts:
+            self.assertNotRegex(prompt, '聊天原文|只供回应|私下心情|私人计划')
+
+    def test_speech_uses_only_matching_primary_model(self):
+        import discretion
+        model = mock.Mock(return_value='["好呀"]')
+        config = {'dsh': {'provider': 'deepseek-official', 'model': 'deepseek-flash'},
+                  'socialV2': {'speech': {'mode': 'live', 'provider': 'thinking'}}}
+        data = {'model': 'deepseek-flash', 'payload': {'voice': '简短', 'drafts': ['好']}}
+        with mock.patch('discretion.bridge_config', return_value=config), mock.patch.dict('os.environ', {
+                'LLM_BASE_URL': 'https://api.deepseek.com/v1', 'LLM_MODEL': 'deepseek-flash'}):
+            self.assertEqual(discretion.render_speech(data, model), ['好呀'])
+            self.assertIsNone(discretion.render_speech(dict(data, model='another'), model))
+            self.assertIsNone(discretion.render_speech(dict(data, payload=dict(data['payload'], context=['记录'])), model))
+            config['socialV2']['speech']['mode'] = 'off'
+            self.assertIsNone(discretion.render_speech(data, model))
+        self.assertEqual(model.call_count, 1)
+        self.assertFalse(model.call_args.kwargs['thinking'])
+
+    def test_review_needs_explicit_model_approval(self):
+        import discretion
+        data = {'phase': 'compare', 'drafts': ['好呀'], 'payload': {'voice': '随意'}, 'candidate': ['行啊']}
+        for result in [True, False]:
+            model = mock.Mock(return_value=json.dumps({'allow': result}))
+            self.assertIs(discretion.review_speech(data, model), result)
+        for result in ['true', 1, None]:
+            with self.assertRaises(ValueError):
+                discretion.review_speech(data, mock.Mock(return_value=json.dumps({'allow': result})))
+        self.assertEqual(discretion.manual_note('self', '今天的故事', mock.Mock(side_effect=TimeoutError)), discretion.sealed())
+
+    def test_disclosure_separates_outgoing_plan_from_reference(self):
+        import discretion
+        data = {'phase': 'disclose', 'drafts': ['先歇会儿吧'], 'context': [{'text': '仅用作对照'}],
+                'payload': {'voice': '随意', 'plan': {'intent': '建议休息', 'avoid': ['别催促']}}}
+        model = mock.Mock(side_effect=['{"allow":true}', '{"allow":false}', TimeoutError])
+        self.assertTrue(discretion.review_speech(data, model))
+        prompt = model.call_args.args[0]
+        material = json.loads(prompt.split('\n')[-1])
+        self.assertEqual(material['待发送'], data['payload'])
+        self.assertEqual(material['对照原话'], data['drafts'])
+        self.assertEqual(material['上下文'], data['context'])
+        self.assertFalse(model.call_args.kwargs['thinking'])
+        self.assertFalse(discretion.review_speech(data, model))
+        with self.assertRaises(TimeoutError):
+            discretion.review_speech(data, model)
 
 
 class FlushInboxTest(unittest.TestCase):

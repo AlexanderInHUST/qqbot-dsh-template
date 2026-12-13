@@ -4,8 +4,10 @@
 // 记了什么，偶尔改一条兴趣、喜恶，开头、说话、性格只往大里长。这里每 refreshMinutes 分钟取一次 /self/card，
 // 把人格卡里 <!-- grow:名字 --> 包着的部分换成档案里的，变了就重写 state/role-card-v2.md（系统提示里那份要等压缩才换）。
 // 画画、做视频的风格也跟着年龄（socialV2.draw.style / video.style 写了就以配置为准）。
-// extras 连不上、档案还没有时照人格卡原文。档案还没导入时把人格卡原文送去导入一次（那天就是她的生日）。
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { applyGrowRegions } from '../role-card.js';
 
 export function createGrowth(app) {
@@ -15,6 +17,48 @@ export function createGrowth(app) {
   let sig = '';
   let seededTried = false;
   let lastError = '';
+  let source = 'raw';
+  let owner = '';
+  let request = 0;
+  const cache = path.join(app.STATE_DIR, 'growth-last-good.json');
+  const hash = (text) => crypto.createHash('sha256').update(text).digest('hex');
+  const valid = (data) => data?.ok && data.regions && !Array.isArray(data.regions)
+    && typeof data.regions === 'object' && Object.keys(data.regions).length > 0
+    && Object.values(data.regions).every((value) => typeof value === 'string');
+
+  function restore() {
+    if (!growthCfgV2().enabled || !fs.existsSync(cache)) return;
+    try {
+      const saved = JSON.parse(fs.readFileSync(cache, 'utf8'));
+      if (!saved.role || !valid(saved.card) || hash(JSON.stringify([saved.role, saved.card])) !== saved.digest) throw new Error();
+      owner = saved.role;
+      card = { ...saved.card, birthday: false, notices: [] };
+      source = 'cache';
+    } catch {
+      lastError = '上次成长缓存损坏，请核对档案';
+      log(`[成长] ${lastError}`);
+    }
+  }
+
+  function personaSnapshotV2() {
+    const raw = roleRawContent();
+    const effective = app.currentRoleHintV2();
+    const voice = app.speechVoiceV2();
+    const speech = cfg.socialV2?.speech;
+    const role = app.readRoleState().role;
+    let systemCard = null;
+    let presetDigest = null;
+    try { systemCard = fs.readFileSync(path.join(app.STATE_DIR, 'role-card-v2.md'), 'utf8'); } catch {}
+    try { presetDigest = hash(app.readPresetPromptText('qq-chat-v2').text); } catch {}
+    return {
+      schema: 1, captured: Date.now(), role, raw, effective, voice, growth: growthV2(),
+      source: growthV2() ? source : 'raw', degraded: !!lastError || !!(owner && owner !== role),
+      systemFileMatches: systemCard === (app.roleCardInSystemPromptV2() ? effective : ''),
+      hashes: { raw: hash(raw), effective: hash(effective), voice: hash(voice), preset: presetDigest },
+      configured: { model: cfg.dsh?.model || 'deepseek-flash', speechMode: speech?.mode || 'off',
+        speechModel: speech?.provider === 'thinking' ? cfg.dsh?.model : speech?.model || null, systemCard: app.roleCardInSystemPromptV2() },
+    };
+  }
 
   function growthCfgV2() {
     const c = cfg.socialV2?.growth ?? {};
@@ -25,10 +69,9 @@ export function createGrowth(app) {
       timeoutMs: Math.max(1000, num(c.timeoutMs, 10000)),
     };
   }
-  const extrasUrlV2 = (route) => String(cfg.socialV2?.longTermMemory?.url ?? 'http://extras:8940/recall').replace(/\/recall$/, route);
 
   async function extrasJsonV2(route, body) {
-    const res = await fetch(extrasUrlV2(route), {
+    const res = await fetch(app.extrasUrlV2(route), {
       ...(body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(growthCfgV2().timeoutMs),
     });
@@ -47,9 +90,15 @@ export function createGrowth(app) {
   }
 
   async function refreshGrowthV2() {
+    const serial = ++request;
     if (!growthCfgV2().enabled) { setCardV2(null); return; }
+    const role = app.readRoleState().role;
+    const stale = () => serial !== request || role !== app.readRoleState().role;
     try {
+      if (owner && role !== owner) throw new Error('成长档案与当前角色不符');
       let data = await extrasJsonV2('/self/card');
+      if (stale()) return;
+      if (data.empty && (card || fs.existsSync(cache))) throw new Error('已有成长记录，拒绝重新导入');
       if (data.empty && !seededTried) {
         const raw = String(roleRawContent() || '');
         if (/<!--\s*grow:\w+\s*-->/.test(raw)) {
@@ -57,12 +106,26 @@ export function createGrowth(app) {
           const r = await extrasJsonV2('/self/profile/seed', { card: raw });
           log(`[成长] 从人格卡导入档案：${r.seeded ?? 0} 条，生日 ${r.born}`);
           data = await extrasJsonV2('/self/card');
+          if (stale()) return;
         }
       }
+      if (data.empty || data.enabled === false) {
+        source = 'raw';
+        lastError = '';
+        setCardV2(null);
+        return;
+      }
+      if (!valid(data) || (card && Object.keys(card.regions).some((name) => !(name in data.regions)))) {
+        throw new Error('成长档案不完整');
+      }
       lastError = '';
-      setCardV2(data.empty || data.enabled === false || !data.regions ? null : data);
+      const persist = role && (source !== 'service' || JSON.stringify(card) !== JSON.stringify(data));
+      if (role) owner = role;
+      source = 'service';
+      setCardV2(data);
+      if (persist) app.atomicWriteJson(cache, { role, card: data, digest: hash(JSON.stringify([role, data])) });
     } catch (error) {
-      // 连不上就接着用上次的（重启后第一次就是原文）
+      if (stale()) return;
       const msg = String(error?.message ?? error);
       if (msg !== lastError) log(`[成长] 取成长档案失败：${msg}`);
       lastError = msg;
@@ -83,19 +146,21 @@ export function createGrowth(app) {
     return list.length ? `- 你最近发现自己有点变了：${list.join('；')}。这是你自己心里的感觉，聊到了自然说，用你自己的话说、别照这句原话，不用专门去跟人讲。` : '';
   }
   function growthV2() {
-    return growthCfgV2().enabled && card ? card : null;
+    return growthCfgV2().enabled && card && (!owner || owner === app.readRoleState().role) ? card : null;
   }
 
   return {
     exports: {
       birthdayLineV2,
       growthNoticeLineV2,
-      growRoleTextV2: (raw) => applyGrowRegions(raw, growthCfgV2().enabled ? card?.regions : null),
+      growRoleTextV2: (raw) => applyGrowRegions(raw, growthV2()?.regions),
+      personaSnapshotV2,
       growthV2,
       refreshGrowthV2,
     },
     link() {
       ({ roleRawContent, syncRoleCardFileV2 } = app);
+      restore();
     },
     start() {
       app.scheduler.every('growth', growthCfgV2().refreshMs, refreshGrowthV2, { firstDelayMs: 0 });

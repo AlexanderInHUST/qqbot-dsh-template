@@ -132,7 +132,7 @@ await test('睡觉时间里到点：提示她要等起床才叫', () => fixture(
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.match(r.data.hint, /那时候你在睡觉/);
 }));
-await test('到点：不在聊就用 reminder 唤醒，提示里有【到点了】和那件事；投递后删掉；还没到点的写在【你记着的事】', () => fixture(async ({ h, remind, promptsText }) => {
+await test('到点：投递后等本人确认，同一条完成两次仍只结案一次', () => fixture(async ({ h, remind, promptsText }) => {
   await remind({ note: '给大家看 2048 截图', minutes: 10 });
   const later = (await remind({ note: '晚点问阿红吃了没', minutes: 120 })).data.id;
   const now = Date.now();
@@ -147,7 +147,15 @@ await test('到点：不在聊就用 reminder 唤醒，提示里有【到点了�
   assert.ok(p.includes(later), '带上 id 方便取消');
   assert.match(p, /你之前在这里说好要做的事到时间了/);
   assert.equal(h.getSocialV2State(KEY).lastWakeReason, 'reminder');
-  assert.deepEqual(JSON.parse(JSON.stringify(h.socialV2.reminders.map((r) => r.note))), ['晚点问阿红吃了没'], '投递后到点的那条删掉');
+  const first = h.socialV2.reminders[0];
+  assert.ok(first.shownAt);
+  assert.ok(p.includes(`done="${first.id}"`));
+  assert.equal((await remind({ done: first.id }, 'private:42')).data.ok, false);
+  assert.equal((await remind({ done: first.id })).data.ok, true);
+  assert.equal((await remind({ done: first.id })).data.ok, true);
+  assert.equal(h.socialV2.reminderHistory.length, 1);
+  assert.equal(h.socialV2.reminderHistory[0].status, 'done');
+  assert.deepEqual(JSON.parse(JSON.stringify(h.socialV2.reminders.map((r) => r.note))), ['晚点问阿红吃了没']);
   assert.equal(h.dueRemindersV2(KEY).length, 0);
 }));
 
@@ -164,7 +172,7 @@ await test('到点：正在聊就插一句【到点了】，不另外唤醒', ()
   assert.match(t, /【到点了】group:456[\s\S]*给大家看截图/);
   assert.ok(t.includes(h.getSocialV2State(KEY).agentToken));
   assert.equal(promptsText().length, wakes, '没另外唤醒');
-  assert.equal(h.socialV2.reminders.length, 0);
+  assert.equal(h.socialV2.reminders[0].deliveries, 1);
 }));
 
 await test('到点时正忙（还没开始回合）：等闲下来再叫；别的唤醒提示里顺带给了也算', () => fixture(async ({ h, remind, promptsText, idle }) => {
@@ -176,10 +184,9 @@ await test('到点时正忙（还没开始回合）：等闲下来再叫；别�
   assert.equal(promptsText().length, 0, '忙着不叫');
   assert.equal(h.dueRemindersV2(KEY).length, 1, '记成到点了');
   idle();
-  // 别的原因先叫醒了她：提示里带上【到点了】，投递后删掉
   await h.sendWakePromptV2(KEY, 'atMention');
   assert.match(promptsText().at(-1), /【到点了】[\s\S]*给大家看截图/);
-  assert.equal(h.socialV2.reminders.length, 0);
+  assert.equal(h.socialV2.reminders[0].deliveries, 1);
   idle();
   await h.reminderTickV2(t0 + 60000);
   assert.equal(promptsText().length, 1, '已经给过了，不再叫');
@@ -189,13 +196,14 @@ await test('夜里睡着不叫，主人叫醒的窗口照叫；醒了再叫，�
   await remind({ note: '给大家看截图', minutes: 10 });
   const pv = h.getSocialV2State('private:42');
   pv.bootstrapSent = true;
-  await remind({ note: '跟爸爸说晚安', minutes: 10 }, 'private:42', pv.agentToken);
+  const bedtime = await remind({ note: '跟爸爸说晚安', minutes: 10 }, 'private:42', pv.agentToken);
   h.cfg.socialV2.nightSleep = { enabled: true, from: '00:01', to: '00:00' };
   h.nightOwnerAwakeUntil.set('private:42', Date.now() + 20 * 60000);
   const t0 = Date.now() + 11 * 60000;
   await h.reminderTickV2(t0);
   assert.equal(promptsText().length, 1, '只叫了主人叫醒的那个');
   assert.match(promptsText()[0], /跟爸爸说晚安/);
+  assert.equal((await remind({ done: bedtime.data.id }, 'private:42', pv.agentToken)).data.ok, true);
   assert.equal(h.socialV2.reminders.filter((r) => r.key === KEY && !r.firedAt).length, 1, '群里那件还没触发');
   // 早上醒了（到点后 40 分钟）
   h.cfg.socialV2.nightSleep = { enabled: false };

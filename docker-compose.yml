@@ -58,6 +58,7 @@ services:
     environment:
       TZ: Asia/Shanghai   # 唤醒提示里的“当前时间”、夜间降低主动概率都按这个时区
       AIOHUB_API_KEY: ${AIOHUB_API_KEY:-}   # qq_draw 画画（socialV2.draw，aiohub 的图像模型）
+      SPEECH_API_KEY: ${SPEECH_API_KEY:-}
     network_mode: "service:dsh"
     volumes:
       - dsh-home:/data/dsh
@@ -66,7 +67,30 @@ services:
       - ./roles:/opt/qq-bridge/roles
       # 她的文件夹（src/app/files.js）：只有 bridge 和 extras（4 点清理）挂，dsh 和沙箱都看不到
       - yumei-files:/opt/qq-bridge/files
-    depends_on: [dsh, snowluma]
+      - workshop-ipc:/run/workshop:ro
+    depends_on: [dsh, snowluma, workshop-sandbox]
+    restart: unless-stopped
+
+  workshop-sandbox:
+    build:
+      context: qq-bridge/src/workshop
+      dockerfile: sandbox/Dockerfile
+    image: qqbot-workshop:local
+    network_mode: none
+    user: '1000:1000'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.5
+    mem_limit: 192m
+    memswap_limit: 192m
+    pids_limit: 32
+    ulimits:
+      core: 0
+      nofile: 128
+      fsize: 0
+    volumes:
+      - workshop-ipc:/run/workshop
     restart: unless-stopped
 
   # QQ 协议端：SnowLuma 官方镜像（motricseven7/snowluma），原样使用、不改不重打包（EULA §5.4）。
@@ -240,6 +264,7 @@ networks:
           ip_range: 172.31.250.128/25
 
 volumes:
+  workshop-ipc: {}
   dsh-home: {}         # DSH 配置、会话、模型 API Key（.credentials.yaml）
   bridge-state: {}     # qq-bridge 状态：会话映射、记忆、黑话库、表情包、控制台令牌
   qq-gateway-data: {}  # SnowLuma 配置；以下三个升级时千万别删，否则要重新扫码

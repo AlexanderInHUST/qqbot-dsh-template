@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
 import http from 'node:http';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { openToolFixture } from './lib/qq-tool-fixture.mjs';
 import { compactModelMessage, compactModelData, serializeModelData } from '../src/qq-model-view.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shortMessage = {
   seq: 21, messageId: '-2026', sender: '小明', userId: '10001',
   text: '刚刚那个梗笑死我了', plain: '刚刚那个梗笑死我了', tail: '刚刚那个梗笑死我了',
@@ -158,22 +153,16 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
     api.listen(0, '127.0.0.1', resolve);
   });
   let fixture;
-  let client;
   try {
-    // Descendant modules resolve the project's dependencies; no credentials,
-    // live config or user runtime state are copied into this test fixture.
-    fixture = await fs.mkdtemp(path.join(ROOT, '.tmp-model-view-test-'));
-    await fs.mkdir(path.join(fixture, 'src'));
-    await Promise.all(['mcp-snowluma-safe.js', 'qq-model-view.js', 'sensitive.js'].map((name) =>
-      fs.copyFile(path.join(ROOT, 'src', name), path.join(fixture, 'src', name))));
-    await fs.writeFile(path.join(fixture, 'config.json'), JSON.stringify({ consolePort: api.address().port }));
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [path.join(fixture, 'src', 'mcp-snowluma-safe.js')], cwd: fixture, stderr: 'pipe'
-    });
-    client = new Client({ name: 'qq-model-view-test', version: '1.0.0' });
-    await client.connect(transport);
+    fixture = await openToolFixture({ consolePort: api.address().port,
+      socialV2: { tools: { reply: false }, longTermMemory: { personCards: true } } });
+    const { client } = fixture;
     const listed = await client.listTools();
+    assert.equal(listed.tools.some(tool => ['qq_reply', 'qq_send_voice', 'qq_set_sticker_remark'].includes(tool.name)), false);
+    const append = listed.tools.find(tool => tool.name === 'qq_memory_append');
+    assert.deepEqual(append.inputSchema.properties.category.enum, ['activeTopic', 'pendingThought']);
+    assert.doesNotMatch(JSON.stringify(append), /memberImpression/);
+    assert.equal(listed.tools.find(tool => tool.name === 'qq_send_message').inputSchema.properties.replyToMessageId, undefined);
     for (const name of ['qq_mark_read', 'qq_set_wake_config']) {
       const schema = listed.tools.find((tool) => tool.name === name).inputSchema;
       assert.equal(schema.properties.throughSeq.type, 'integer');
@@ -244,14 +233,8 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
       assert.equal(requests.length, before, `invalid throughSeq ${value} must not reach the API`);
     }
   } finally {
-    if (client) await client.close();
+    await fixture?.close();
     api.closeAllConnections();
     await new Promise((resolve) => api.close(resolve));
-    if (fixture) {
-      const resolved = path.resolve(fixture);
-      assert.equal(path.dirname(resolved), ROOT);
-      assert.ok(path.basename(resolved).startsWith('.tmp-model-view-test-'));
-      await fs.rm(resolved, { recursive: true, force: true });
-    }
   }
 });

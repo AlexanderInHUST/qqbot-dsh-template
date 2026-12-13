@@ -23,6 +23,7 @@
 //    那既不满足"仿真会话不得拥有本地执行能力"的注册期要求，也会诱导模型去调它。
 //    所以本地工具必须同时出现在下面的 restrict 名单里。
 import { NATIVE_TOOL_NAMES } from '../../src/qq-capabilities.js'
+import { hiddenQqTools } from '../../src/capabilities/registry.js'
 import { sharedBrowserCheck, sharedBrowserState } from '../../src/shared-browser.js'
 
 export const name = 'qq-tool-restrict'
@@ -246,9 +247,11 @@ export function apply(ctx, config = {}) {
   // qqbot_agent：守卫行 config.hideTools 列这个 preset 用不着的工具（全名），从工具清单里藏起来、执行时也拒绝。
   // 2026-10-24 数过三天的会话记录：二代模式里旧的只读工具、qq_send_group_message 这些从没调过，每次请求白带着它们的说明。
   const hideTools = Array.isArray(config?.hideTools) ? config.hideTools.filter((n) => typeof n === 'string' && n) : []
+  hideTools.push(...hiddenQqTools(config?.qqRole))
   // config.hidePrefixes：整个 MCP 都不给（qq-play 不要 snowluma 的 MCP 工具，QQ 的事只用原生工具，2026-11-08）。
   // 名字是 MCP 连上以后才有的，靠下面的扫描藏；执行时和 hideTools 一样拒。
   const hidePrefixes = Array.isArray(config?.hidePrefixes) ? config.hidePrefixes.filter((n) => typeof n === 'string' && n) : []
+  if (config?.qqRole === 'learn') hidePrefixes.push('qq_', 'mcp__snowluma__', 'mcp__snowluma-host__')
   const isHidden = (name) => hideTools.includes(name) || hidePrefixes.some((prefix) => name.startsWith(prefix))
   // 名字现在不存在的先记下来，执行期白名单仍然兜底。
   const pending = new Set()

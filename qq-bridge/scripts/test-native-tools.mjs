@@ -37,7 +37,7 @@ test('参数 schema 只用 DSH 认的关键字，没有 key、token', () => {
   }
   assert.equal(new Set(NATIVE_TOOL_NAMES).size, NATIVE_TOOL_NAMES.length, '守卫的名单不重复');
   assert.deepEqual([...NATIVE_TOOL_NAMES].sort(), [...new Set([...nativeToolNamesFor('play'), ...nativeToolNamesFor('chat')])].sort());
-  assert.equal(nativeToolNamesFor('play').length, 7);
+  assert.equal(nativeToolNamesFor('play').length, 8);
   // 返回图片的留在 MCP
   for (const n of ['qq_get_message_images', 'qq_get_forward_msg', 'qq_get_sticker_image', 'qq_get_self_image']) assert.ok(!NATIVE_TOOL_NAMES.includes(n), n);
   assert.equal(capabilityEnabled(cap('qq_draw'), { socialV2: { tools: { draw: false } } }), false);
@@ -118,8 +118,29 @@ async function fixture(run, side = 'play') {
   finally { await new Promise((resolve) => server.close(resolve)); await h.close(); }
 }
 
+test('引用回复四种配置组合：注册和实际发送一致，旧清单也要复核', () => fixture(async ({ h, tool, exec }) => {
+  const session = 'sid-group:456';
+  const state = h.getSocialV2State('group:456');
+  state.recentMessages.push({ seq: 17, messageId: '5001', text: '早', userId: '777' });
+  const calls = new Map();
+  h.toolCalls.set(session, calls);
+  for (const sendMessage of [false, true]) for (const reply of [false, true]) {
+    Object.assign(h.cfg.socialV2.tools, { sendMessage, reply });
+    const names = nativeToolDefs({ side: 'chat', cfg: h.cfg }).map(def => def.name);
+    assert.equal(names.includes('qq_reply'), sendMessage && reply);
+    assert.equal(names.includes('qq_send_message'), sendMessage);
+    const callId = `test-${sendMessage}-${reply}`;
+    const call = { name: 'qq_reply', startedAt: Date.now() };
+    calls.set(callId, call);
+    const pending = tool('qq_reply').execute({ replyToMessageId: 17, message: '早呀' }, { ...exec(session), callId });
+    if (sendMessage && reply) assert.equal(JSON.parse((await pending).text).sent, 1);
+    else await assert.rejects(pending, /工具未启用/);
+    assert.equal(call.outcome.status, sendMessage && reply ? 'delivered' : 'failed');
+  }
+}, 'chat'));
+
 test('插件按会话 id 找到窗口，心情、发消息走那个会话的令牌', () => fixture(async ({ h, defs, tool, exec, logs }) => {
-  assert.deepEqual(defs.map((d) => d.name), nativeToolNamesFor('play'));
+  assert.deepEqual(defs.map((d) => d.name), nativeToolNamesFor('play').filter(name => name !== 'qq_skill_run'));
   const r = await tool('qq_set_mood').execute({ mood: '美滋滋', why: '这关过了' }, exec('sid-play:main'));
   assert.match(r.text, /记下了/);
   assert.equal(h.socialV2.mood.key, 'play:main');
@@ -139,7 +160,7 @@ test('不认识的会话、参数错了都直接失败', () => fixture(async ({ 
 }));
 
 test('聊天那边：只管自己这个聊天，照旧填的 key、token 拿掉，key 填了别处就说清楚', () => fixture(async ({ h, defs, tool, exec }) => {
-  assert.deepEqual(defs.map((d) => d.name), nativeToolNamesFor('chat'));
+  assert.deepEqual(defs.map((d) => d.name), nativeToolNamesFor('chat').filter(name => !['qq_send_voice', 'qq_list_voices', 'qq_skill_run'].includes(name)));
   const sent = await tool('qq_send_message').execute({ messages: ['在的'] }, exec('sid-group:456'));
   assert.match(sent.text, /ok/);
   const entry = h.getSocialV2State('group:456').recentMessages.at(-1);

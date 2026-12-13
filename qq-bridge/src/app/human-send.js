@@ -154,15 +154,6 @@ export function createHumanSend(app) {
   function mergedHintV2(asked, cap) {
     return `你一次想发 ${asked} 条，这里一次最多 ${cap} 条，多出来的并进最后一条发了。下次挑最想说的说，别的等人问。`;
   }
-  // 没发出去的几条：退回预占的发送额度，返回这几条
-  function releaseNotSentV2(st, reservedAt, sentMessages) {
-    const notSent = Array.isArray(sentMessages?.notSent) ? sentMessages.notSent : [];
-    for (let i = 0; i < notSent.length; i++) {
-      const idx = st.sendTimes.indexOf(reservedAt);
-      if (idx >= 0) st.sendTimes.splice(idx, 1);
-    }
-    return notSent;
-  }
   function interruptHintV2(sentCount, notSent) {
     return `你发到第 ${sentCount} 条时对方插了句话，后面 ${notSent.length} 条没发（notSent）。先看看他说了啥（qq_get_unread_messages），还想说再发，不想说就算了。`;
   }
@@ -203,56 +194,44 @@ export function createHumanSend(app) {
   }
 
   // 返回发出去的条数组；被插话打断时数组上带 notSent（没发的那几条）
-  function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null) {
+  function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null, ready = null) {
     const assertSendAllowed = captureSendGuard(key);
     const interrupted = messages.length > 1 ? interruptCheckV2(key) : null;
     const [kind, id] = key.split(':');
     const sent = [];
-    const failed = [];
-    const unsent = []; // 发失败的那条和它后面没再发的
-    let notSent = null;
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      const useReply = i === 0 ? replyToMessageId : null;
-      const useAt = i === 0 ? atUserId : null;
-      app.sendChain = app.sendChain
-        .then(async () => {
-          if (notSent) { notSent.push(msg); return; }
-          // 一条发失败后面的就不发了：2026-10-27 15:45 第一条网络异常、第二条照发，
-          // 她以为都没发出去又整段重发，群里同一句出现两次、顺序还倒了。
-          if (failed.length) { unsent.push(msg); return; }
-          if (i > 0 && interrupted && sent.length && !failed.length && interrupted()) {
-            notSent = [msg];
+    return app.enqueueSend(key, async (slot) => {
+      try {
+        for (const [index, message] of messages.entries()) {
+          if (index > 0 && delays[index - 1]) await sleep(delays[index - 1]);
+          await slot();
+          if (index > 0 && interrupted?.()) {
             log(`[reserved2] 分条发送被插话打断 ${key}：发了 ${sent.length} 条，后面的不发了`);
-            return;
+            break;
           }
           assertSendAllowed();
-          await onebotSend(kind, id, msg, useReply, useAt);
-          sent.push(msg);
-        })
-        .catch((error) => {
-          log(`QQ 发送失败 (${key}):`, error?.message ?? error);
-          failed.push(error);
-          unsent.push(msg);
-        });
-      if (i < delays.length) {
-        const d = delays[i];
-        app.sendChain = app.sendChain.then(() => (notSent || failed.length ? null : sleep(d)));
-      }
-    }
-    return app.sendChain.then(() => {
-      if (failed.length > 0) {
+          if (ready && !ready(index)) break;
+          await onebotSend(kind, id, message, index === 0 ? replyToMessageId : null, index === 0 ? atUserId : null);
+          sent.push(message);
+        }
+      } catch (error) {
+        log(`QQ 发送失败 (${key}):`, error?.message ?? error);
+        const unsent = messages.slice(sent.length);
         // 错误文字会原样给她看，写清哪几条已经发出去了，免得她整段重发
         const quote = (list) => list.map((m) => `「${String(m).slice(0, 60)}」`).join('');
-        const detail = sent.length
+        const unknown = error?.deliveryUnknown === true;
+        const detail = unknown
+          ? `已确认 ${sent.length} 条。第 ${sent.length + 1} 条送达情况未知，先核对聊天记录，不要直接重发；之后 ${unsent.length - 1} 条没有尝试。`
+          : sent.length
           ? `已经发出去 ${sent.length} 条：${quote(sent)}，别再发；没发出去的 ${unsent.length} 条：${quote(unsent)}，要补只补这几条。`
           : (messages.length > 1 ? `这 ${messages.length} 条都没发出去。` : '这条没发出去。');
-        const err = new Error(`QQ 发送失败：${failed[0]?.message ?? '未知错误'}。${detail}`);
+        const err = new Error(`QQ 发送失败：${error?.message ?? '未知错误'}。${detail}`);
         err.sent = sent.slice();
-        err.unsent = unsent.slice();
+        err.statusCode = error?.statusCode;
+        if (unknown) err.uncertain = unsent[0];
+        err.unsent = unsent.slice(unknown ? 1 : 0);
         throw err;
       }
-      if (notSent) sent.notSent = notSent;
+      if (sent.length < messages.length) sent.notSent = messages.slice(sent.length);
       return sent;
     });
   }
@@ -266,7 +245,6 @@ export function createHumanSend(app) {
       mergeBubblesV2,
       mergedHintV2,
       splitBubbleV2,
-      releaseNotSentV2,
       sendMessagesV2,
     },
     link() {

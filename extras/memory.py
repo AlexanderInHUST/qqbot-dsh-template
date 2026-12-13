@@ -44,11 +44,13 @@ Keep what will be needed (2026-11-24, 主人："memory 是需要预测之后可�
   唤醒时不给；成长记录、长大、外面的人物卡（figures.py）夜里回看时还读得到。
 """
 
-import difflib
+import json
 import math
 import re
 import time
 import uuid
+
+import discretion
 
 from store import (LOCK, extras_config, home_groups, load_json, outside, owner_subjects, owner_words, rejection_reason,
                    save_json, secret_reason, source_key, state_path)
@@ -56,6 +58,7 @@ from store import (LOCK, extras_config, home_groups, load_json, outside, owner_s
 PATH = state_path("memory.json")
 ARCHIVE_PATH = state_path("memory-archive.json")
 RULES = "rules"
+BASES = ('亲述', '共同见证', '转述', '未确认')
 SUBJECT_RE = re.compile(r"^(self|qq:\d{5,12}|group:\d{5,12})$")
 DAY = 86400
 
@@ -288,7 +291,9 @@ def _archive_put(entries: list[dict], reason: str, cfg: dict | None = None, **ex
             continue
         db["entries"].append({**e, "archivedAt": now, "archiveReason": reason, **extra})
     limit = int(cfg.get("archiveMax") or 0)
-    if limit and len(db["entries"]) > limit:
+    if limit > 0 and len(db["entries"]) > limit:
+        save_json(state_path(f"memory-cold/{time.time_ns()}-{uuid.uuid4().hex}.json"),
+                  {"entries": db["entries"][:-limit]})
         db["entries"] = db["entries"][-limit:]
     save_json(ARCHIVE_PATH, db)
 
@@ -399,6 +404,12 @@ def shown_in(e: dict, key: str | None, homes: set[str], owner_terms=()) -> bool:
     was heard in outside groups: not the owners' private chats, not the home group. Her own things are
     hers to tell, except where they involve an owner (主人/爸爸/妈妈/阿明…); what she saw in her free time
     (见闻 from play:main) goes everywhere. The owner's rules have their own scope (in_scope)."""
+    if 'privacy' in e or discretion.enabled():
+        return discretion.permits(e, key)
+    return _legacy_visible(e, key, homes, owner_terms)
+
+
+def _legacy_visible(e, key, homes, owner_terms):
     if not key or not outside(key, homes) or e["subject"] == RULES:
         return True
     if e["subject"] == "self":
@@ -411,7 +422,7 @@ def shown_in(e: dict, key: str | None, homes: set[str], owner_terms=()) -> bool:
 
 
 def recall(subjects: list[str], query: str = "", key: str | None = None,
-           limits: dict[str, int] | None = None) -> list[dict]:
+           limits: dict[str, int] | None = None, proactive: bool = False, *, incoming=None, selected=()) -> list[dict]:
     """Every rule that applies in `key`, then per subject the memories most related to `query`
     (the current chat), ties broken by strength. Memories that are clearly related count as having
     come up again. `limits` lowers recallPerSubject for some subjects (people who have a card)."""
@@ -419,22 +430,32 @@ def recall(subjects: list[str], query: str = "", key: str | None = None,
     tcfg = _told_cfg(cfg)
     limits = limits or {}
     wanted = [RULES, "self"] + [_check_subject(s) for s in subjects if s.strip() not in ("self", RULES)]
+    protected = discretion.enabled()
     now = time.time()
     qt = tokens(query)
+    fresh = tokens(incoming) if incoming is not None else qt
+    fresh_tri = _trigrams(incoming) if incoming is not None else None
     with LOCK:
         db = _load()
-        pool = [e for e in db["entries"] if e["subject"] != RULES]
+        if selected and proactive:
+            import recall_index
+            audience = recall_index.Audience(key, subjects, proactive=True)
+            selected = [row for row in selected if recall_index.scope(key, True) and audience.permits(row)]
+        priority = {row['id']: (index, row) for index, row in enumerate(selected) if row.get('kind') != 'episode'}
+        entries = [entry for entry in db['entries'] if (not protected and 'privacy' not in entry)
+                   or discretion.permits(entry, key, proactive)]
+        pool = [e for e in entries if e["subject"] != RULES]
         idf = _idf(pool)
         rare_idf = math.log((len(pool) + 1) / 2) + 0.1  # in at most 2 memories
         run_idf = _rare_cut(len(pool))
         qtri = _trigrams(query)
         homes = home_groups() if key else set()
-        terms = owner_words(aliases=_owner_aliases()) if key and outside(key, homes) else []
+        terms = owner_words(aliases=_owner_aliases()) if not protected and key and outside(key, homes) else []
         out, hit = [], False
         for subject in dict.fromkeys(wanted):
             # 文件只在它所在的那个聊天给（私聊的文件不会因为对方在群里说话就出现在群里）
             # 群友的事（收件箱）不给原文，卡上有（friendInbox）；她自己查（没有 key）时照给
-            rows = [e for e in db["entries"] if e["subject"] == subject and shown_in(e, key, homes, terms)
+            rows = [e for e in entries if e['subject'] == subject and (protected or 'privacy' in e or _legacy_visible(e, key, homes, terms))
                     and (not _is_file(e) or (key and e.get("fileKey") == key)) and not (key and _inbox(e, cfg))]
             scored = []
             if subject == RULES:
@@ -451,10 +472,15 @@ def recall(subjects: list[str], query: str = "", key: str | None = None,
                                             min(0.5, (strong + loose) / 2)))
                     # 讲过的见闻不再当话头（2026-10-23 她把同一只偷鞋的黄鼠狼讲了四个地方）：
                     # 聊天里又说到它才带上。她自己查（没有 key）时都给
-                    if key and tcfg["enabled"] and _is_log(e) and e.get("told") and on_topic < 1.0:
+                    if (key and tcfg["enabled"] and _is_log(e) and e.get("told") and on_topic < 1.0
+                            and e not in selected):
                         continue
                     scored.append((e, on_topic, 0.6 * on_topic + 0.4 * strength(e, cfg, now)))
-                scored.sort(key=lambda x: x[2], reverse=True)
+                def rank(item):
+                    position, snapshot = priority.get(item[0]['id'], (len(selected), None))
+                    return (position if snapshot == item[0] else len(selected), -item[2])
+
+                scored.sort(key=rank)
                 logs = [x for x in scored if _is_log(x[0])]
                 # 最新记的几条见闻总给（recallRecentLogs）：问她今天干了啥，手里得有今天的事，
                 # 不能全被昨天那些聊到过、强度一直是满的长笔记占了
@@ -471,7 +497,12 @@ def recall(subjects: list[str], query: str = "", key: str | None = None,
             for e, rel in scored:
                 # 刚在这里讲过的：聊天里那些词是她自己说的，不算“又想起来了”，不延长它
                 own_words = tcfg["enabled"] and key and now - float((e.get("told") or {}).get(key, 0)) < DAY
-                if subject != RULES and rel >= 1.0 and not own_words:
+                refresh = subject != RULES and rel >= 1.0 and not own_words
+                if refresh and incoming is not None:
+                    shared = tokens(e['text']) & fresh
+                    strong, _ = _rare_shared(e['text'], shared, fresh_tri, idf, rare_idf, run_idf)
+                    refresh = strong >= 2 or (len(shared) >= 2 and relevance(e['text'], fresh, idf) >= max(float(cfg['hitThreshold']), 0.01))
+                if refresh:
                     # spaced repetition: coming up again within one conversation (12 h) only restarts the clock
                     if now - e.get("lastHit", 0) > DAY / 2:
                         e["hits"] = int(e.get("hits", 0)) + 1
@@ -479,11 +510,25 @@ def recall(subjects: list[str], query: str = "", key: str | None = None,
                     hit = True
                 out.append({"id": e["id"], "subject": subject, "text": e["text"],
                             "updated": time.strftime("%Y-%m-%d", time.localtime(e["updated"])),
+                            **({'basis': e['basis']} if e.get('basis') in BASES else {}),
                             **({"kind": e["kind"]} if e.get("kind") in ("summary", "log", "file", "theme", "trait") else {}),
                             **({"days": len(e.get("days") or [])} if _is_theme(e) else {}),
                             **({"file": e.get("file"), "name": e.get("name")} if _is_file(e) else {}),
                             **({"scope": e["scope"]} if e.get("scope") else {}),
-                            **({"told": sorted(e["told"])} if tcfg["enabled"] and e.get("told") else {})})
+                            **({"told": [key] if protected else sorted(e["told"])} if tcfg["enabled"] and e.get("told")
+                               and (not protected or key in e["told"]) else {})})
+        for row in selected:
+            if row.get('archiveReason'):
+                import recall_index
+                if (not proactive and recall_index.scope(key) and recall_index.permitted(row, key)
+                        and row in _load_archive()['entries']):
+                    out.append({'kind': 'log', 'subject': 'self', 'id': row['id'],
+                                'text': '旧见闻（不是当前事实或约定）：' + row['text'],
+                                'updated': time.strftime('%Y-%m-%d', time.localtime(row['updated']))})
+            if (row.get('kind') == 'episode' and row.get('source') == key and discretion.permits(row, key)
+                    and row in db.get('episodes', [])):
+                out.append({'kind': 'episode', 'subject': 'self', 'text': row['text'],
+                            'updated': time.strftime('%Y-%m-%d', time.localtime(row['created']))})
         if hit:
             save_json(PATH, db)
     return out
@@ -503,7 +548,7 @@ def told(key: str, text: str) -> list[str]:
     now = time.time()
     with LOCK:
         db = _load()
-        pool = [e for e in db["entries"] if e["subject"] != RULES]
+        pool = [e for e in discretion.eligible(db['entries'], key, False) if e['subject'] != RULES]
         idf = _idf(pool)
         cut = _rare_cut(len(pool))
         ids = []
@@ -528,8 +573,31 @@ def same_story(a: str, b: str, idf: dict[str, float], cfg: dict) -> bool:
     return len(ta & tb) >= int(cfg["logDupMinShared"]) and overlap(ta, tb, idf) >= float(cfg["logDupOverlap"])
 
 
+def _remember_version(entry: dict, reason: str) -> None:
+    stamp = time.time_ns()
+    save_json(state_path(f"memory-versions/{stamp}-{uuid.uuid4().hex}.json"),
+              {"before": entry, "reason": reason, "at": stamp / 1e9})
+
+
+def _add_evidence(entry: dict, evidence: list[dict] | None) -> None:
+    if not evidence:
+        return
+    refs = {(ref["key"], ref["messageId"]): ref for ref in [*entry.get("evidence", []), *evidence]}
+    entry["evidence"] = list(refs.values())[-32:]
+
+
+def _promote_trait(db: dict, entry: dict, cfg: dict) -> None:
+    others = [row for row in db["entries"] if _is_trait(row) and row is not entry]
+    if others and len(others) >= cfg["maxTraits"]:
+        victim = min(others, key=lambda row: strength(row, cfg, time.time()))
+        _archive_put([victim], "evicted", cfg)
+        db["entries"].remove(victim)
+    entry["kind"] = "trait"
+
+
 def note(subject: str, text: str, source: str = "", trusted: bool = False, interest: int | None = None,
-         scope: list[str] | None = None, trait: bool = False) -> dict:
+         scope: list[str] | None = None, trait: bool = False, evidence: list[dict] | None = None, privacy=None,
+         basis=None) -> dict:
     """trusted=True only from digest.py (owner verified by QQ sender); unlocks subject "rules".
     A self note with an `interest` (1-3), or any self note from the play session, is a 见闻 (kind=log).
     `scope` (rules only, already checked with check_scope): where the rule applies; empty = everywhere.
@@ -559,7 +627,7 @@ def note(subject: str, text: str, source: str = "", trusted: bool = False, inter
                 and _is_log(e) == is_log]
         # 挤谁只在同一个池子里挑：trait 和她自己的别的事各算各的上限；找“差不多的一条”还是两边一起找
         same = [e for e in near if _is_trait(e) == trait]
-        if is_log and same:
+        if is_log and same and not discretion.enabled():
             # The same story again (2026-10-22 she read one 果壳 article four times and noted it each time,
             # so it came up three times as often): keep the first note, don't refresh it.
             idf = _idf([e for e in db["entries"] if e["subject"] != RULES] + [{"text": text}])
@@ -570,18 +638,27 @@ def note(subject: str, text: str, source: str = "", trusted: bool = False, inter
                 return {"ok": True, "duplicate": dup["id"],
                         "hint": f"这件事你 {time.strftime('%m-%d', time.localtime(dup['created']))} 已经记过了"
                                 f"（「{dup['text'][:40]}…」），没再记一遍。这个你之前看过了，换一样新鲜的吧。"}
-        # Near-duplicate of an existing memory: update it instead of piling up copies.
         for e in near:
-            if difflib.SequenceMatcher(None, e["text"], text).ratio() > 0.75:
-                e.update(text=text, updated=now, source=source)
-                if subject == RULES:
-                    _set_scope(e, scope)
-                if trait:
-                    e["kind"] = "trait"
-                if is_log:
-                    e["interest"] = max(_interest(e.get("interest")), _interest(interest or 1))
-                save_json(PATH, db)
-                return {"ok": True, "updated": e["id"]}
+            if e["text"] != text or e.get("kind") == "summary" or set(e.get("scope") or []) != set(scope):
+                continue
+            if privacy is not None or 'privacy' in e:
+                if privacy is None or source_key(source) != source_key(e.get('source')):
+                    continue
+                combined = discretion.inherited([e, {'privacy': privacy}])
+                if combined != e.get('privacy'):
+                    _remember_version(e, 'privacy')
+                    e['privacy'] = combined
+            if trait and not _is_trait(e):
+                _remember_version(e, "trait")
+                _promote_trait(db, e, cfg)
+            if source and source != e.get("source"):
+                e["seen"] = list(dict.fromkeys([*heard_in(e), source_key(source)]))
+            _add_evidence(e, evidence)
+            if basis:
+                e['basis'] = basis
+            e["updated"] = now
+            save_json(PATH, db)
+            return {"ok": True, "updated": e["id"]}
         if subject == RULES and len(same) >= cfg["maxRules"]:
             # Never silently drop one of the owner's instructions to make room.
             raise ValueError(f"主人的叮嘱已经有 {len(same)} 条（上限 maxRules），先在 memory.json 里清理")
@@ -589,9 +666,16 @@ def note(subject: str, text: str, source: str = "", trusted: bool = False, inter
                  "created": now, "updated": now, "hits": 0, "source": source}
         if is_log:
             entry.update(kind="log", interest=_interest(interest or 1))
+            if source == "play:main":
+                entry["rootEventIds"] = ["play:" + entry["id"]]
         elif trait:
             entry["kind"] = "trait"
         _set_scope(entry, scope)
+        if privacy is not None:
+            entry['privacy'] = privacy
+        _add_evidence(entry, evidence)
+        if basis:
+            entry['basis'] = basis
         db["entries"].append(entry)
         cap = (cfg["maxLogs"] if is_log else cfg["maxTraits"] if trait else cfg["maxSelf"] if subject == "self"
                else cfg["maxPerOwner"] if subject in cfg["_owners"] else cfg["maxPerSubject"])
@@ -636,8 +720,30 @@ def dedup_logs(dry_run: bool = True) -> list[dict]:
     return out
 
 
+def sources_by_id(ids, entries=None):
+    if not ids:
+        return {}
+    with LOCK:
+        if LOCK.enabled and entries is None:
+            with LOCK.transaction() as conn:
+                rows = conn.execute('SELECT id,payload FROM facts WHERE id IN (SELECT value FROM json_each(?))',
+                                    (json.dumps(list(ids)),))
+                return {ident: json.loads(payload) for ident, payload in rows}
+        rows = _load()['entries'] if entries is None else entries
+        sources = {row['id']: row for row in rows if row['id'] in ids}
+        missing = ids - sources.keys()
+        if missing:
+            sources.update({row['id']: row for row in _load_archive()['entries']
+                            if row['id'] in missing and row.get('archiveReason') != 'forgot'})
+        return sources
+
+
 def get(memory_id: str) -> dict | None:
     with LOCK:
+        if LOCK.enabled:
+            with LOCK.transaction() as conn:
+                row = conn.execute("SELECT payload FROM facts WHERE doc='memory.json' AND id=?", (memory_id,)).fetchone()
+                return json.loads(row[0]) if row else None
         return next((e for e in _load()["entries"] if e["id"] == memory_id), None)
 
 
@@ -649,7 +755,7 @@ def _set_scope(e: dict, scope: list[str]) -> None:
 
 
 def update(memory_id: str, text: str, source: str = "", trusted: bool = False, scope: list[str] | None = None,
-           trait: bool = False) -> dict:
+           trait: bool = False, evidence: list[dict] | None = None, privacy=None, basis=None) -> dict:
     """Rewrite one memory in place (used by digest.py when a fact or rule changed).
     `scope` None keeps a rule's scope; a list (maybe empty = everywhere) replaces it.
     `trait` turns one of her plain self facts into a trait (never the other way)."""
@@ -663,13 +769,28 @@ def update(memory_id: str, text: str, source: str = "", trusted: bool = False, s
         reason = _reason(e["subject"], text) if text else "text 不能为空"
         if reason:
             raise ValueError(reason)
-        now = time.time()
-        e.update(text=text, updated=now, source=source)
+        _remember_version(e, "update")
+        if privacy is not None or 'privacy' in e:
+            e['privacy'] = discretion.inherited([e, {'privacy': privacy}])
+        changed = text != e["text"]
+        if changed:
+            e.pop("evidence", None)
+            e.pop("rootEventIds", None)
+            e.pop('basis', None)
+        if basis:
+            e['basis'] = basis
+        _add_evidence(e, evidence)
+        if source and source != e.get("source"):
+            e["seen"] = list(dict.fromkeys([*heard_in(e), source_key(source)]))
+        e.update(text=text, updated=time.time(), source=source or e.get("source", ""))
         if scope is not None and e["subject"] == RULES:
             _set_scope(e, scope)
         if trait and e["subject"] == "self" and not e.get("kind"):
-            e["kind"] = "trait"
+            _promote_trait(db, e, _cfg())
         save_json(PATH, db)
+        if changed and LOCK.enabled:
+            import people
+            people.invalidate_source(memory_id)
     return {"ok": True, "updated": memory_id}
 
 
@@ -679,11 +800,26 @@ def forget(memory_id: str, trusted: bool = False) -> dict:
         target = next((e for e in db["entries"] if e["id"] == memory_id), None)
         if target and target["subject"] == RULES and not trusted:
             raise ValueError("主人的叮嘱只有主人能让你忘掉，不能自己删")
+        if not target and LOCK.enabled:
+            archive_db = _load_archive()
+            archived = next((row for row in archive_db['entries'] if row['id'] == memory_id
+                             and row.get('kind') == 'log' and row.get('archiveReason') != 'forgot'), None)
+            if archived:
+                import people
+                archived.update(archiveReason='forgot', archivedAt=time.time())
+                save_json(ARCHIVE_PATH, archive_db)
+                people.invalidate_source(memory_id)
+                return {'ok': True, 'removed': 1}
         before = len(db["entries"])
         if target:
+            if target["subject"] == RULES:
+                _remember_version(target, "forget")
             _archive_put([target], "forgot")
         db["entries"] = [e for e in db["entries"] if e["id"] != memory_id]
         save_json(PATH, db)
+        if target and LOCK.enabled:
+            import people
+            people.invalidate_source(memory_id)
     return {"ok": True, "removed": before - len(db["entries"])}
 
 
@@ -708,7 +844,7 @@ def by_subject() -> dict[str, list[dict]]:
     return groups
 
 
-def fold(subject: str, old_ids: list[str], texts: list[str]) -> list[str]:
+def fold(subject: str, originals: list[dict], texts: list[str]) -> list[str]:
     """Replace some memories of one subject with summary entries (the nightly job).
     Returns the new ids; does nothing if no usable text came back."""
     if subject == RULES:
@@ -724,10 +860,13 @@ def fold(subject: str, old_ids: list[str], texts: list[str]) -> list[str]:
     if not clean:
         return []
     now = time.time()
-    old = set(old_ids)
+    old = {row['id']: {field: value for field, value in row.items() if field != 'strength'} for row in originals}
     with LOCK:
         db = _load()
         gone = [e for e in db["entries"] if e["id"] in old and e["subject"] == subject]
+        if not gone or len(gone) != len(old) or any(entry != old[entry['id']] for entry in gone):
+            return []
+        policy = {'privacy': discretion.inherited(gone)} if discretion.enabled() or any('privacy' in e for e in gone) else {}
         created = min((e["created"] for e in gone), default=now)
         seen = sorted({s for e in gone for s in heard_in(e)})  # the impression may be shown where all of them may
         db["entries"] = [e for e in db["entries"] if e not in gone]
@@ -736,7 +875,7 @@ def fold(subject: str, old_ids: list[str], texts: list[str]) -> list[str]:
         for i, t in zip(ids, clean):
             db["entries"].append({"id": i, "subject": subject, "text": t, "kind": "summary",
                                   "created": created, "updated": now, "hits": 0, "source": "consolidate",
-                                  **({"seen": seen} if seen else {})})
+                                  "from": list(old), **policy, **({"seen": seen} if seen else {})})
         save_json(PATH, db)
     return ids
 
@@ -800,6 +939,11 @@ def put_theme(text: str, days: list[str], members: list[str], theme_id: str | No
         e["updated"] = now
         e["days"] = sorted(set(e.get("days") or []) | {str(d) for d in days})
         e["members"] = list(dict.fromkeys((e.get("members") or []) + [str(m) for m in members]))[-200:]
+        if discretion.enabled() or 'privacy' in e:
+            ids = set(e['members'])
+            sources = sources_by_id(ids, db['entries'])
+            evidence = [sources.get(ref, {}) for ref in ids]
+            e['privacy'] = discretion.inherited(evidence + ([e] if theme_id else []))
         if seen:
             e["seen"] = sorted(set(e.get("seen") or []) | set(seen))
         if figure:
@@ -833,9 +977,9 @@ def archive_inbox(carded_at: dict[str, float], now: float | None = None) -> list
     with LOCK:
         db = _load()
         gone = [e for e in db["entries"] if _inbox(e, cfg) and e["created"] < cut
-                and (e["created"] <= float(carded_at.get(e["subject"]) or 0) or e["created"] < hard)]
+                and (e["updated"] <= float(carded_at.get(e["subject"]) or 0) or e["updated"] < hard)]
         if gone:
-            carded = [e for e in gone if e["created"] <= float(carded_at.get(e["subject"]) or 0)]
+            carded = [e for e in gone if e["updated"] <= float(carded_at.get(e["subject"]) or 0)]
             _archive_put(carded, "carded", cfg)
             _archive_put([e for e in gone if e not in carded], "inbox-expired", cfg)
             db["entries"] = [e for e in db["entries"] if e not in gone]

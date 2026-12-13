@@ -68,12 +68,12 @@ export function createReplyTiming(app) {
     }, c);
   }
   /** 离“对方说完了”还差多久（毫秒，≤0 就是已经安静够了）；没开时返回 null。userId 同上。 */
-  function quietLeftV2(key, st, now = Date.now(), userId = null) {
+  function quietLeftV2(key, st, now = Date.now(), userId = null, thinking = false) {
     const q = quietNeededV2(key, st, now, userId);
     if (!q) return null;
     const mine = userId != null ? lastIncomingOfV2(st, userId) : null;
     const at = mine ? Number(mine.time) || 0 : Number(st?.lastIncomingAt) || 0;
-    return q.ms - (now - at);
+    return (thinking ? q.thinkMs ?? q.ms : q.ms) - (now - at);
   }
 
   // 她还没看过的别人的话（unread 和 recent 合起来，按 seq 去重）
@@ -112,7 +112,7 @@ export function createReplyTiming(app) {
    * 发前看一眼。drafts 是她这次要发的几条；byPlay：自由时间那边发进来的不拦。
    * 要拦就返回给她的结果（不发），不拦返回 null。
    */
-  async function preSendHoldV2(key, { drafts = [], replyToMessageId = null, atUserId = null, byPlay = false } = {}) {
+  function preSendHoldV2(key, { drafts = [], replyToMessageId = null, atUserId = null, byPlay = false } = {}) {
     const c = replyTimingCfgV2();
     if (!c.enabled || !c.holdBeforeSend || byPlay || key === PLAY_KEY) return null;
     const st = getSocialV2State(key);
@@ -121,6 +121,10 @@ export function createReplyTiming(app) {
     if (hold.count >= c.maxHoldsPerTurn) return null;
     const relevant = relevantUnseenV2(key, st, { replyToMessageId, atUserId });
     if (!relevant.length) return null;
+    return holdForUpdateV2(key, st, c, hold, relevant, drafts);
+  }
+
+  async function holdForUpdateV2(key, st, c, hold, relevant, drafts) {
     // 对方可能还在打字：等他这段说完（最多 holdQuietMaxMs），一起给她看
     const start = Date.now();
     while (Date.now() - start < c.holdQuietMaxMs) {

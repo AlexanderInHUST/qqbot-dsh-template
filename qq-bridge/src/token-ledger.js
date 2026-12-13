@@ -29,7 +29,6 @@ import {
   DEFAULT_PRICE_TABLE,
   ZERO_BUCKETS,
   addBuckets,
-  costOfBuckets,
   isPeakAt,
   normalizeUsage,
   priceUsage,

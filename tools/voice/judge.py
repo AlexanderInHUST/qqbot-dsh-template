@@ -63,7 +63,8 @@ def load_samples(path=None):
     """voice-samples.json：给了路径读本地的，不然从 extras 容器里拿。没有返回 None。"""
     if path:
         return json.load(open(path, encoding='utf-8')) if os.path.exists(path) else None
-    out = subprocess.run(['sg', 'docker', '-c', 'docker compose exec -T extras cat /data/voice-samples.json'],
+    script = 'import json,store; print(json.dumps(store.load_json(store.state_path("voice-samples.json"),None)))'
+    out = subprocess.run(['sg', 'docker', '-c', f"docker compose exec -T extras python3 -c '{script}'"],
                          capture_output=True, text=True, cwd=ROOT, stdin=subprocess.DEVNULL)
     if out.returncode or not out.stdout.strip():
         return None

@@ -16,6 +16,7 @@ import time
 import uuid
 
 import memory
+import discretion
 from store import LOCK, extras_config, load_json, rejection_reason, save_json, state_path
 
 PATH = state_path("life.json")
@@ -136,7 +137,7 @@ def update_threads(body: dict, complete, bot: str = "鱼妹", now: float | None 
     cfg = _cfg()
     now = now or time.time()
     since = float(body.get("startedAt") or 0) / 1000 or now - 3 * 3600
-    notes = [e["text"] for e in memory.entries_for(["self"])
+    notes = [e["text"] for e in discretion.eligible(memory.entries_for(['self']))
              if e.get("kind") == "log" and float(e.get("updated", 0)) >= since - 60]
     with LOCK:
         db = _load()
@@ -266,6 +267,8 @@ DIARY_PROMPT = (
 
 def _owner_recent() -> str:
     import people
+    if discretion.enabled():
+        return '（不知道）'
     out = []
     for subject, p in people.all_people().items():
         if not people.is_owner(subject):
@@ -378,6 +381,7 @@ THINK_PROMPT = (
 
 def _target_text(t: dict) -> str:
     key = str(t.get("key") or "")
+    protected = discretion.enabled()
     head = f"- {key}（{str(t.get('label') or '')[:30]}，那边已经安静了 {int(t.get('silenceMinutes') or 0)} 分钟）"
     facts = [f"  注意：{' '.join(str(t['note']).split())[:80]}"] if t.get("note") else []
     if t.get("bigOnly"):  # 2026-11-10 大事随时说，小事睡前说
@@ -386,13 +390,16 @@ def _target_text(t: dict) -> str:
         subject = f"qq:{key[8:]}"
         import people
         p = people.get(subject) if people.enabled() else None
-        card = people.card_for(p, key, people.is_owner(subject)) if p else ""
+        card = people.card_for(p, key, people.is_owner(subject), proactive=True) if p else ''
         if card:
             facts.append("  人物卡：" + " / ".join(ln.strip() for ln in card.split("\n") if ln.strip())[:400])
-        rows = sorted(memory.entries_for([subject]), key=lambda e: -float(e.get("updated", 0)))[:8]
     else:
-        rows = sorted(memory.entries_for([key]), key=lambda e: -float(e.get("updated", 0)))[:5]
-    facts += [f"  记得：{e['text'][:80]}" for e in rows]
+        subject = key
+    rows = discretion.eligible(memory.entries_for([subject]), key)
+    recent = sorted(rows, key=lambda row: -float(row.get('updated', 0)))[:8 if subject != key else 5]
+    facts += [f"  记得：{row['text'][:80]}" for row in recent]
+    if protected:
+        return '\n'.join([head, *facts])
     lines = [f"  {' '.join(str(x).split())[:100]}" for x in (t.get("lastLines") or [])[-10:]]
     # 2026-11-15：她在这里已经说过的（bridge 给的；12-01 起是 3 天、最近 20 句，不是今天的带日期），讲过的别再想成念头
     told = [f"  {' '.join(str(x).split())[:90]}" for x in (t.get("toldToday") or [])[-20:] if str(x).strip()]
@@ -412,11 +419,21 @@ def think(body: dict, complete, bot: str = "鱼妹", now: float | None = None) -
     targets = [t for t in (body.get("targets") or [])[:6] if isinstance(t, dict) and t.get("key")]
     if not targets:
         return {"ok": True, "thoughts": []}
+    protected = discretion.enabled()
+    if protected and len(targets) > 1:
+        thoughts = [thought for target in targets for thought in
+                    think({**body, 'targets': [target]}, complete, bot, now)['thoughts']]
+        return {'ok': True, 'thoughts': sorted(thoughts, key=lambda row: -row['score'])}
+    if protected:
+        body = {**body, 'plan': [], 'mood': '平常'}
     with LOCK:
         db = _load()
         threads = _live_threads(db, cfg, now)
     keys = [str(t["key"]) for t in targets]
-    logs = sorted((e for e in memory.entries_for(["self"]) if e.get("kind") == "log" and now - float(e.get("updated", 0)) < 86400),
+    if protected:
+        threads = []
+    logs = sorted((e for e in discretion.eligible(memory.entries_for(['self']), keys[0] if len(keys) == 1 else None)
+                   if e.get('kind') == 'log' and now - float(e.get('updated', 0)) < 86400),
                   key=lambda e: -float(e.get("updated", 0)))[:8]
     prompt = THINK_PROMPT.format(
         bot=bot, persona=_persona(body, cfg), now=str(body.get("now") or time.strftime("%H:%M"))[:30],

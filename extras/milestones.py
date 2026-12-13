@@ -23,6 +23,7 @@ import time
 import uuid
 
 import memory
+import discretion
 from store import (LOCK, _SOURCE_RE, bridge_config, extras_config, home_groups, load_json, outside, owner_words,
                    rejection_reason, save_json, state_path)
 
@@ -129,6 +130,10 @@ def add(item: dict, by: str, now: float | None = None, artwork_files: set | None
         new = {"id": "m" + uuid.uuid4().hex[:8], "date": date, "age": _age(date), "title": title, "text": text,
                "kind": kind, "from": [str(x) for x in item.get("from") or []][:20], "images": images, "seen": seen,
                "by": by, "added": now}
+        if 'privacy' in item:
+            new['privacy'] = item['privacy']
+        elif discretion.enabled():
+            new['privacy'] = discretion.sealed()
         if any(_same(new, old, cfg) for old in db["items"]):
             return {"ok": False, "error": "这件已经记过了", "duplicate": True}
         if by == "night" and any(_same(new, old, cfg) for old in db["removed"]):
@@ -160,9 +165,11 @@ def view() -> dict:
             "nights": dict(sorted(db["nights"].items())[-30:])}
 
 
-def shown_in(item: dict, key: str | None, homes: set[str], owner_terms=()) -> bool:
+def shown_in(item: dict, key: str | None, homes: set[str], owner_terms=(), *, protected=None, proactive=False) -> bool:
     """Same rule as her memories: outside groups don't get what was heard in private / at home, or any owner word.
     Birthdays (seen nothing) are hers to tell anywhere."""
+    if 'privacy' in item or (discretion.enabled() if protected is None else protected):
+        return discretion.permits(item, key, proactive)
     if not key or not outside(key, homes):
         return True
     if any(not (s == "play:main" or outside(s, homes)) for s in item.get("seen") or []):
@@ -175,7 +182,7 @@ def shown_in(item: dict, key: str | None, homes: set[str], owner_terms=()) -> bo
 _GENERIC = {"第一", "一次", "次第", "今天", "一个"}
 
 
-def recall(key: str | None, query: str = "", now: float | None = None) -> list[dict]:
+def recall(key: str | None, query: str = "", now: float | None = None, proactive: bool = False, preferred=None) -> list[dict]:
     """For the wake prompt: this day in earlier years (anniversaries) first, then up to recallRelated that
     the chat is about. Each: {id, date, age, title, text, ago?}."""
     now = now or time.time()
@@ -185,8 +192,9 @@ def recall(key: str | None, query: str = "", now: float | None = None) -> list[d
     with LOCK:
         items = list(_load()["items"])
     homes = home_groups()
-    terms = owner_words(aliases=memory._owner_aliases()) + ["爸爸", "妈妈"] if key and outside(key, homes) else []
-    items = [x for x in items if shown_in(x, key, homes, terms)]
+    protected = discretion.enabled()
+    terms = owner_words(aliases=memory._owner_aliases()) + ['爸爸', '妈妈'] if not protected and key and outside(key, homes) else []
+    items = [item for item in items if shown_in(item, key, homes, terms, protected=protected, proactive=proactive)]
     today = _day(now)
     out, picked = [], set()
     for x in items:
@@ -194,10 +202,13 @@ def recall(key: str | None, query: str = "", now: float | None = None) -> list[d
             out.append({**_brief(x), "ago": f"{int(today[:4]) - int(x['date'][:4])} 年前的今天"})
             picked.add(x["id"])
     qt = memory.tokens(query) - _GENERIC
-    if qt:
+    if qt or preferred:
         scored = []
         for x in items:
             if x["id"] in picked:
+                continue
+            if x == preferred:
+                scored.append((float('inf'), x))
                 continue
             body = x["title"] + " " + x["text"]
             if len((memory.tokens(body) - _GENERIC) & qt) < 2:
@@ -218,9 +229,11 @@ def browse(key: str, query: str = "", limit: int = 30) -> dict:
     if not (key == "play:main" or _SOURCE_RE.match(key)):
         key = "group:0"
     homes = home_groups()
-    terms = owner_words(aliases=memory._owner_aliases()) + ["爸爸", "妈妈"] if outside(key, homes) else []
+    protected = discretion.enabled()
+    terms = owner_words(aliases=memory._owner_aliases()) + ['爸爸', '妈妈'] if not protected and outside(key, homes) else []
     with LOCK:
-        items = [x for x in _load()["items"] if shown_in(x, key, homes, terms)]
+        items = [item for item in _load()['items'] if shown_in(item, None if protected or 'privacy' in item else key,
+                 homes, terms, protected=protected, proactive=True)]
     qt = memory.tokens(query) - _GENERIC
     if qt:
         items = [x for x in items if len((memory.tokens(x["title"] + " " + x["text"]) - _GENERIC) & qt) >= 2]
@@ -239,7 +252,7 @@ def for_evidence(since: float) -> list[dict]:
     with LOCK:
         items = list(_load()["items"])
     homes = home_groups()
-    return [x for x in items if x["date"] >= _day(since) and not any(outside(s, homes) for s in x.get("seen") or [])]
+    return [x for x in discretion.eligible(items) if x['date'] >= _day(since) and not any(outside(s, homes) for s in x.get('seen') or [])]
 
 
 # ---- artworks ----
@@ -304,15 +317,18 @@ def day_evidence(day: str) -> list[dict]:
     have = {e["id"] for e in entries}
     # 淡掉、挤掉、进了人物卡的原文在存档里（memory-archive.json），回看那天时照样算
     entries += [e for e in memory.archived(since=start, until=end) if e["id"] not in have]
-    for e in entries:
+    for e in discretion.eligible(entries):
         if e["subject"] == memory.RULES or e.get("kind") in ("file", "theme") or not (start <= e.get("created", 0) < end):
             continue
         places = list(e["seen"]) if e.get("seen") else [_place(e.get("source"))]
         about = "她自己" if e["subject"] == "self" else e["subject"]
         kind = "见闻" if e.get("kind") == "log" else "记忆"
         out.append({"id": e["id"], "kind": kind, "about": about, "places": places,
+                    **({'privacy': e['privacy']} if 'privacy' in e else {}),
                     "where": "、".join(w for w in dict.fromkeys(_where(p, homes) for p in places) if w),
                     "text": e["text"], "time": time.strftime("%H:%M", time.localtime(e["created"]))})
+    if discretion.enabled():
+        return out
     with LOCK:
         ldb = life._load()
     plan = ldb["plans"].get(day)
@@ -390,7 +406,7 @@ def propose(day: str, complete, n: int | None = None, bot: str | None = None) ->
         return []
     with LOCK:
         db = _load()
-    existing = "\n".join(f"- {x['date']} {x['title']}" for x in db["items"]) or "（还没有）"
+    existing = "\n".join(f"- {x['date']} {x['title']}" for x in discretion.eligible(db['items'])) or '（还没有）'
     age = _age(day)
     prompt = PICK_PROMPT.format(bot=bot or bridge_config().get("botName") or "鱼妹", day=day,
                                 age=f"{age} 岁" if age else "八岁左右", n=n, existing=existing, lines=_lines(ev))
@@ -405,7 +421,9 @@ def propose(day: str, complete, n: int | None = None, bot: str | None = None) ->
         images = [f for f in x.get("images") or [] if f in files]
         images += [by_id[i]["file"] for i in cites if by_id[i].get("file") and by_id[i]["file"] not in images]
         seen = sorted({p for i in cites for p in by_id[i]["places"]})
+        sources = [by_id[ref] for ref in cites]
         out.append({"date": day, "kind": x.get("kind"), "title": x.get("title"), "text": x.get("text"),
+                    **({'privacy': discretion.inherited(sources)} if any('privacy' in row for row in sources) else {}),
                     "from": cites, "images": images, "seen": seen})
     return out
 

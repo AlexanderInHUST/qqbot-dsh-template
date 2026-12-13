@@ -16,6 +16,7 @@ import time
 
 import httpx
 
+import discretion
 import memory
 from store import LOCK, extras_config, load_json, save_json, state_path
 
@@ -44,7 +45,8 @@ def _who(subject: str) -> str:
 
 
 def complete(prompt: str, max_tokens: int = 65536, image: tuple[str, str] | None = None,
-             effort: str | None = None, llm: dict | None = None) -> str:
+             effort: str | None = None, llm: dict | None = None, timeout: float = 900,
+             thinking: bool = True) -> str:
     """One chat completion on the LLM_* model (also used by digest.py), or on `llm` (see night_llm).
     The model is a reasoning model: max_tokens covers the reasoning too, so keep it generous,
     otherwise it thinks until the budget runs out and returns no content.
@@ -58,13 +60,14 @@ def complete(prompt: str, max_tokens: int = 65536, image: tuple[str, str] | None
     if image:  # (mime, base64)
         content = [{"type": "text", "text": prompt},
                    {"type": "image_url", "image_url": {"url": f"data:{image[0]};base64,{image[1]}"}}]
+    reasoning = ({"reasoning_effort": effort or llm.get("effort") or os.environ.get("LLM_REASONING_EFFORT", "high")}
+                 if thinking else {"thinking": {"type": "disabled"}})
     r = httpx.post(
         base + "/chat/completions",
         headers={"Authorization": "Bearer " + key},
         json={"model": llm.get("model") or os.environ["LLM_MODEL"], "messages": [{"role": "user", "content": content}],
-              "max_tokens": max_tokens,
-              "reasoning_effort": effort or llm.get("effort") or os.environ.get("LLM_REASONING_EFFORT", "high")},
-        timeout=900,
+              "max_tokens": max_tokens, **reasoning},
+        timeout=timeout,
     )
     r.raise_for_status()
     choice = r.json()["choices"][0]
@@ -137,14 +140,22 @@ def _llm(prompt: str) -> list[str]:
 
 
 def _fold(subject: str, rows: list[dict], target: int) -> str:
+    if discretion.enabled() or any('privacy' in row for row in rows):
+        groups = discretion.partitions(rows)
+        return '; '.join(_fold_group(subject, group, min(target, len(group) - 1))
+                         for group in groups.values() if len(group) > 1) or 'skipped: separate audiences'
+    return _fold_group(subject, rows, target)
+
+
+def _fold_group(subject, rows, target):
     rows = sorted(rows, key=lambda e: e["updated"])
     lines = "\n".join(f"- ({time.strftime('%Y-%m-%d', time.localtime(e['updated']))}) {e['text']}" for e in rows)
     try:
         texts = _llm(PROMPT.format(who=_who(subject), target=target, lines=lines))[:target]
     except Exception as exc:  # keep the old memories when the model misbehaves
         return f"skipped: {exc}"
-    ids = memory.fold(subject, [e["id"] for e in rows], texts)
-    return f"{len(rows)} -> {len(ids)}" if ids else "skipped: empty"
+    ids = memory.fold(subject, rows, texts)
+    return f"{len(rows)} -> {len(ids)}" if ids else "skipped: empty or changed"
 
 
 def _step(done: dict, name: str, fn):
@@ -174,7 +185,7 @@ def flush_inbox(complete=None) -> dict:
         return float(p.get("updated") or 0) if int(p.get("pending", 0)) <= 0 else 0.0
 
     for subject, rows in memory.inbox_due().items():
-        if max(e["created"] for e in rows) <= carded(subject):
+        if max(e["updated"] for e in rows) <= carded(subject):
             continue
         try:
             r = people.rewrite(subject, complete)
@@ -245,6 +256,8 @@ def evolve_profile() -> str:
     import selfprofile
     try:
         r = selfprofile.evolve(night_complete)
+        if r.get("proposed"):
+            return f"{len(r['proposed'])} pending review"
         return r.get("skipped") or f"{len(r.get('applied') or [])} changes"
     except Exception as exc:  # noqa: BLE001 - keep her as she is
         return f"failed: {exc}"

@@ -16,7 +16,6 @@ export function createNightSleep(app) {
   // （ownerAwakeMs，默认 20 分钟，主人每说一句就顺延）主人在这个会话里说话也会叫醒她。
   // 夜里被挡掉的消息类唤醒记下来，早上起床后每个会话补一次。
   const nightOwnerAwakeUntil = new Map(); // key -> ts
-  const nightMissedWakes = new Map(); // key -> 夜里最重要的那个唤醒原因
   function nightSleepCfgV2() {
     const n = cfg.socialV2?.nightSleep ?? {};
     return { ...n, ownerAwakeMs: Math.max(60000, Number(n.ownerAwakeMs) || 20 * 60 * 1000) };
@@ -110,8 +109,11 @@ export function createNightSleep(app) {
     // goPlay 是聊天会话里发起的，能发起说明那边醒着（go-play 接口自己按夜间规则把关）
     if (reason === 'admin' || reason === 'goPlay' || ownerAwakeV2(key)) return false;
     if (!isTimerWakeReason(reason) || reason === 'bootstrap') {
-      const cur = nightMissedWakes.get(key);
-      if (!cur || wakePriorityV2(reason) > wakePriorityV2(cur)) nightMissedWakes.set(key, reason);
+      const state = getSocialV2State(key);
+      const previous = state.deferredWake?.reason;
+      state.deferredWake = { reason: previous && wakePriorityV2(previous) > wakePriorityV2(reason) ? previous : reason,
+        seq: state.lastUnreadSeq, overnight: true };
+      saveSocialV2State();
     }
     log(`[reserved2] 夜间睡觉，忽略唤醒 ${key}（${reason}）`);
     return true;
@@ -291,17 +293,26 @@ export function createNightSleep(app) {
       } = app);
     },
     start() {
-    app.scheduler.every('night-start', 60 * 1000, nightStartTickV2);
+    app.scheduler.every('night-start', 60 * 1000, () => {
+      nightStartTickV2();
+      if (!cfg.socialV2?.tools?.skills || socialV2.paused) return;
+      const sleep = sleepStateV2();
+      if (sleep.kind === 'asleep' && Number.isFinite(sleep.wakeAt)) app.reflectWorkshop(localDay(sleep.wakeAt));
+    });
 
     // 起床后补一次夜里被挡掉的唤醒
     app.scheduler.every('night-missed-wakes', 60 * 1000, () => {
-      if (!nightMissedWakes.size || isNightSleepV2() || socialV2.paused) return;
-      for (const [key, reason] of [...nightMissedWakes]) {
-        nightMissedWakes.delete(key);
-        const st = getSocialV2State(key);
-        st.morningWakeAt = Date.now();
-        log(`[reserved2] 起床了，补一次夜里被挡掉的唤醒 ${key}（${reason}）`);
-        scheduleWakeV2(key, reason);
+      if (isNightSleepV2() || socialV2.paused || app.cfg.socialV2?.enabled === false) return;
+      for (const [key, st] of socialV2.conversations) {
+        const pending = st.deferredWake;
+        if (!pending || !app.isSessionAllowed(key) || isConversationBusyV2(key, st)) continue;
+        if (pending.seq > readThroughSeqV2(st)) {
+          if (pending.overnight) st.morningWakeAt = Date.now();
+          scheduleWakeV2(key, pending.reason, pending.seq);
+        } else {
+          st.deferredWake = null;
+          saveSocialV2State();
+        }
       }
     });
     },

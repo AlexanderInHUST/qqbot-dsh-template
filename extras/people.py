@@ -38,7 +38,9 @@ import re
 import time
 import uuid
 
-from store import (LOCK, bridge_config, extras_config, home_groups, load_json, outside, owner_subjects,  # noqa: F401
+import discretion
+
+from store import (LOCK, extras_config, home_groups, load_json, outside, owner_subjects,
                    rejection_reason, save_json, source_key, state_path)
 
 PATH = state_path("people.json")
@@ -201,7 +203,9 @@ def _homes() -> set[str]:
     return home_groups()
 
 
-def visible(item: dict, key: str | None, homes: set[str]) -> bool:
+def visible(item: dict, key: str | None, homes: set[str], protected=None, proactive=False) -> bool:
+    if 'privacy' in item or (discretion.enabled() if protected is None else protected):
+        return discretion.permits(item, key, proactive)
     if not key or not outside(key, homes):
         return True
     seen = item.get("seen") or []
@@ -233,29 +237,51 @@ def when_text(item: dict, now: float) -> str:
     return _date_of(item, now).isoformat()
 
 
+def item_sources(items):
+    import memory
+    protected = discretion.enabled()
+    return memory.sources_by_id({ref for item in items if protected or 'privacy' in item for ref in item.get('from') or []})
+
+
+def current_items(items, sources=None):
+    if sources is None:
+        sources = item_sources(items)
+    result = []
+    for item in items:
+        refs = item.get('from') or []
+        if refs and ('privacy' in item or any('privacy' in sources.get(ref, {}) for ref in refs)):
+            item = {**item, 'privacy': discretion.inherited([item, *(sources.get(ref, {}) for ref in refs)])}
+        result.append(item)
+    return result
+
+
 def render(p: dict, key: str | None = None, owner: bool = False, cfg: dict | None = None,
-           now: float | None = None, homes: set[str] | None = None) -> str:
+           now: float | None = None, homes: set[str] | None = None, *, proactive=False, sources=None, preferred=None) -> str:
     """The items as card lines for conversation `key` (None: everything): faded and done items left
     out, each section at most its limit (newest kept), the whole at most maxChars / ownerMaxChars."""
     cfg, now = cfg or _cfg(), now or time.time()
     homes = (_homes() if key else set()) if homes is None else homes
     limit = int(cfg["ownerMaxChars"] if owner else cfg["maxChars"])
     by = {s: [] for s in SECTIONS}
-    for it in p.get("items") or []:
-        if it.get("sec") in by and alive(it, cfg, now) and visible(it, key, homes):
+    protected = discretion.enabled()
+    def priority(item):
+        return item == preferred, str(item.get('date', ''))
+
+    for it in current_items(p.get('items') or [], sources):
+        if it.get('sec') in by and alive(it, cfg, now) and visible(it, key, homes, protected, proactive):
             by[it["sec"]].append(it)
     for s, rows in by.items():
         if s in WHEN_SECTIONS:
             rows.sort(key=lambda it: str(it.get("date", "")))  # 按先后读
         n = cap(s, owner, cfg)
         if len(rows) > n:
-            newest = {id(it) for it in sorted(rows, key=lambda it: str(it.get("date", "")), reverse=True)[:n]}
+            newest = {id(it) for it in sorted(rows, key=priority, reverse=True)[:n]}
             by[s] = [it for it in rows if id(it) in newest]
     used, kept = 0, {s: [] for s in SECTIONS}
     for s in KEEP_ORDER:
         text = {id(it): f"{it['text']}（{when_text(it, now)}）" if s in WHEN_SECTIONS else it["text"] for it in by[s]}
         chosen = set()
-        for it in sorted(by[s], key=lambda it: str(it.get("date", "")), reverse=True):
+        for it in sorted(by[s], key=priority, reverse=True):
             extra = len(text[id(it)]) + (1 if chosen else len(s) + 2)
             if used + extra > limit:
                 continue
@@ -266,11 +292,13 @@ def render(p: dict, key: str | None = None, owner: bool = False, cfg: dict | Non
 
 
 def card_for(p: dict, key: str | None = None, owner: bool = False, cfg: dict | None = None,
-             now: float | None = None, homes: set[str] | None = None) -> str:
+             now: float | None = None, homes: set[str] | None = None, *, proactive=False, sources=None, preferred=None) -> str:
     """What a wake in `key` gets of this card. An old-style card (no items yet) has no record of
     where it came from: only at home."""
     if "items" in p:
-        return render(p, key, owner, cfg, now, homes)
+        return render(p, key, owner, cfg, now, homes, proactive=proactive, sources=sources, preferred=preferred)
+    if discretion.enabled():
+        return ''
     homes = (_homes() if key else set()) if homes is None else homes
     return "" if key and outside(key, homes) else str(p.get("card") or "")
 
@@ -303,6 +331,7 @@ def apply_ops(items: list[dict], ops: list[dict], facts: list[dict], owner: bool
     Returns (items, applied, rejected [(op, why)])."""
     cfg, now = cfg or _cfg(), now or time.time()
     by_fact = {e["id"]: e for e in facts}
+    protected = discretion.enabled()
     items = [dict(it) for it in items]
     index = {it["id"]: it for it in items}
     applied, rejected = [], []
@@ -328,6 +357,8 @@ def apply_ops(items: list[dict], ops: list[dict], facts: list[dict], owner: bool
                     raise ValueError("已经有这一条了")
                 it = {"id": _new_id(), "sec": sec, "text": text,
                       "date": datetime.date.fromtimestamp(last or now).isoformat(), "from": ids, "seen": seen or ["?"]}
+                if protected or any('privacy' in by_fact[fid] for fid in ids):
+                    it['privacy'] = discretion.inherited([by_fact[fid] for fid in ids])
                 if sec == "约定":
                     it["status"] = "open"
                 items.append(it)
@@ -352,6 +383,8 @@ def apply_ops(items: list[dict], ops: list[dict], facts: list[dict], owner: bool
                 text = _clean_text(op.get("text"), cfg)
                 ids, seen, last = basis(op)
                 it["text"] = text
+                if protected or 'privacy' in it or any('privacy' in by_fact[fid] for fid in ids):
+                    it['privacy'] = discretion.inherited([it, *(by_fact[fid] for fid in ids)])
                 if ids:  # the new facts add to where it was said: shown outside only if all of them were
                     it["from"] = list(dict.fromkeys((it.get("from") or []) + ids))
                     it["seen"] = sorted(set(it.get("seen") or []) | set(seen))
@@ -381,7 +414,7 @@ def _trim_fading(items: list[dict], owner: bool, cfg: dict) -> list[dict]:
     return [it for it in items if it["id"] not in drop]
 
 
-def save_items(subject: str, items: list[dict], source: str = "rewrite") -> dict:
+def save_items(subject: str, items: list[dict], source: str = "rewrite", *, pending=0, carded=None) -> dict:
     """Store new items (the old card goes into versions); card is re-rendered from them."""
     cfg = _cfg()
     subject = _check(subject)
@@ -391,7 +424,9 @@ def save_items(subject: str, items: list[dict], source: str = "rewrite") -> dict
         p = db["people"].setdefault(subject, {})
         _push_version(p, cfg, source)
         now = time.time()
-        p.update(items=items, updated=now, pending=0, source=source)
+        p.update(items=items, updated=now, pending=pending, source=source)
+        if carded is not None:
+            p["carded"] = carded
         if source in ("review", "migrate"):
             p["reviewed"] = now
         p["card"] = render(p, owner=owner, cfg=cfg)
@@ -406,6 +441,25 @@ def _mark(subject: str, **fields) -> None:
         p = db["people"].get(subject)
         if p is not None:
             p.update(fields)
+            save_json(PATH, db)
+
+
+def invalidate_source(ident):
+    with LOCK:
+        db = _load()
+        changed = False
+        for subject, person in db['people'].items():
+            for version in [person, *person.get('versions', [])]:
+                items = version.get('items') or []
+                kept = [item for item in items if ident not in (item.get('from') or [])]
+                if len(kept) == len(items):
+                    continue
+                version['items'] = kept
+                version['card'] = render(version, owner=is_owner(subject))
+                if version is person:
+                    person.update(updated=time.time(), pending=int(person.get('pending', 0)) + 1)
+                changed = True
+        if changed:
             save_json(PATH, db)
 
 
@@ -621,38 +675,56 @@ def rewrite(subject: str, complete, bot: str = "鱼妹", dry_run: bool = False, 
     cfg, now = _cfg(), time.time()
     subject = _check(subject)
     owner = is_owner(subject)
-    facts = [e for e in memory.entries_for([subject]) if e.get("kind") != "log"]
-    p = get(subject) or {}
-    migrate = "items" not in p
+    with LOCK:
+        facts = [e for e in memory.entries_for([subject]) if e.get("kind") != "log"]
+        p = get(subject) or {}
+    migrate = 'items' not in p and bool(p.get('card'))
     items = prune(p.get("items") or [], cfg, now)
     # 群友的事进了卡就挪进存档（memory.friendInbox）：夜里仔细看卡时可能一条事实都没有，只看卡本身
     if not facts and not (migrate and p.get("card")) and not (review and items):
         return {"ok": False, "subject": subject, "error": "没有关于这个人的记忆"}
-    names = p.get("aliases") or []
-    prompt = rewrite_prompt(subject, facts, items, p.get("card", "") if migrate else "", bot, names,
-                            since=0 if migrate else float(p.get("reviewed" if review else "updated") or 0),
-                            migrate=migrate, review=review)
-    items, applied, rejected = apply_ops(items, _parse_ops(complete(prompt)), facts, owner, cfg, migrate=migrate, now=now)
-    who = f"{'、'.join(names)}（{subject}）" if names else subject
-    long_ops = [op for op, why in rejected if str(why).startswith("一条太长") and op.get("op") in ("add", "update")]
-    if long_ops:
-        try:
-            short = SHORTEN.format(bot=bot, who=who, item_chars=cfg["itemChars"],
-                                   ops="\n".join(json.dumps(op, ensure_ascii=False) for op in long_ops))
-            ops = [op for op in _parse_ops(complete(short)) if op.get("op") in ("add", "update")][: len(long_ops)]
-            items, more, bad = apply_ops(items, ops, facts, owner, cfg, migrate=migrate, now=now)
-            rejected = [(op, why) for op, why in rejected if not any(op is x for x in long_ops)] + bad
-            applied += more
-        except Exception as e:  # 改短没成就照旧作废
-            print(f"[people] {subject} 改短没成：{e}", flush=True)
-    over = over_caps(items, owner, cfg)
-    if over:
-        merge = MERGE.format(bot=bot, who=who, item_chars=cfg["itemChars"], items=_item_lines(items),
-                             over="、".join(f"{s} {n} 条（最多 {c}）" for s, (n, c) in over.items()))
-        ops = [op for op in _parse_ops(complete(merge)) if op.get("op") in ("update", "delete")]
-        items, more, bad = apply_ops(items, ops, facts, owner, cfg, now=now)
-        applied, rejected = applied + more, rejected + bad
-        items = _trim_fading(items, owner, cfg)
+    protected = discretion.enabled() or any('privacy' in row for row in facts + items)
+    if protected and migrate:
+        raise ValueError('旧卡没有逐条来源，保留原卡')
+    if protected:
+        items = current_items(items)
+        fact_groups = discretion.partitions(facts)
+        item_groups = discretion.partitions(items)
+        groups = [(rows, item_groups.get(group, [])) for group, rows in fact_groups.items()]
+    else:
+        groups = [(facts, items)]
+    names = [] if protected else p.get('aliases') or []
+    applied, rejected = [], []
+    for rows, previous in groups:
+        prompt = rewrite_prompt(subject, rows, previous, p.get('card', '') if migrate else '', bot, names,
+                                since=0 if migrate else float(p.get('reviewed' if review else 'updated') or 0),
+                                migrate=migrate, review=review)
+        revised, changes, errors = apply_ops(previous, _parse_ops(complete(prompt)), rows, owner, cfg,
+                                            migrate=migrate, now=now)
+        long_ops = [op for op, why in errors if why.startswith('一条太长') and op.get('op') in ('add', 'update')]
+        if long_ops:
+            try:
+                short = SHORTEN.format(bot=bot, who=subject, item_chars=cfg['itemChars'],
+                                       ops='\n'.join(json.dumps(op, ensure_ascii=False) for op in long_ops))
+                ops = [op for op in _parse_ops(complete(short)) if op.get('op') in ('add', 'update')][:len(long_ops)]
+                revised, more, bad = apply_ops(revised, ops, rows, owner, cfg, migrate=migrate, now=now)
+                errors = [(op, why) for op, why in errors if op not in long_ops] + bad
+                changes.extend(more)
+            except Exception as error:
+                print(f'[people] {subject} 改短没成：{type(error).__name__}', flush=True)
+        over = over_caps(revised, owner, cfg)
+        if over and not protected:
+            merge = MERGE.format(bot=bot, who=subject, item_chars=cfg['itemChars'], items=_item_lines(revised),
+                                 over='、'.join(f'{sec} {count} 条（最多 {limit}）' for sec, (count, limit) in over.items()))
+            ops = [op for op in _parse_ops(complete(merge)) if op.get('op') in ('update', 'delete')]
+            revised, more, bad = apply_ops(revised, ops, rows, owner, cfg, now=now)
+            changes.extend(more)
+            errors.extend(bad)
+            revised = _trim_fading(revised, owner, cfg)
+        replaced = {item['id'] for item in previous}
+        items = [item for item in items if item['id'] not in replaced] + revised
+        applied.extend(changes)
+        rejected.extend(errors)
     if migrate and not items:
         raise ValueError("拆出来是空的，旧卡片留着")
     for op, why in rejected:
@@ -662,15 +734,25 @@ def rewrite(subject: str, complete, bot: str = "鱼妹", dry_run: bool = False, 
     if dry_run:
         return {**out, "dryRun": True, "items": items, "card": render({"items": items}, owner=owner, cfg=cfg, now=now)}
     # carded：这一刻以前记下的事实都看过了，memory 可以把它们挪进存档（friendInbox）
-    if not applied and not migrate:
-        _mark(subject, pending=0, carded=now, **({"reviewed": now} if review else {}))
-        return {**out, "card": p.get("card", "")}
-    saved = save_items(subject, items, "migrate" if migrate else "review" if review else "rewrite")
-    _mark(subject, carded=now)
+    with LOCK:
+        current = get(subject) or {}
+        latest = {row['id']: row for row in memory.entries_for([subject])}
+        for fact in facts:
+            live = latest.get(fact['id'])
+            if not live or any(live.get(field) != fact.get(field) for field in ('text', 'privacy', 'updated', 'seen')):
+                raise ValueError('人物卡依据已变化，下次再整理')
+        if any(current.get(field) != p.get(field) for field in ("updated", "carded", "reviewed", "items")):
+            raise ValueError("人物卡已更新，保留较新的版本，下次再整理")
+        pending = max(0, int(current.get("pending", 0)) - int(p.get("pending", 0)))
+        if not applied and not migrate:
+            _mark(subject, pending=pending, carded=now, **({"reviewed": now} if review else {}))
+            return {**out, "card": p.get("card", "")}
+        saved = save_items(subject, items, "migrate" if migrate else "review" if review else "rewrite",
+                           pending=pending, carded=now)
     return {**out, "card": saved["card"]}
 
 
-def pick(people: list[str], subjects: list[str], query: str, key: str | None = None) -> list[dict]:
+def pick(people: list[str], subjects: list[str], query: str, key: str | None = None, proactive=False, preferred=None) -> list[dict]:
     """Cards for a wake in conversation `key` (None: everything of every card). Both owners' cards
     always come first, in every conversation (only what may be shown there). Then group friends,
     most relevant first: the people who just spoke (`people`, in order), anyone mentioned by one of
@@ -678,18 +760,24 @@ def pick(people: list[str], subjects: list[str], query: str, key: str | None = N
     cfg, now = _cfg(), time.time()
     homes = _homes() if key else set()
     db = all_people()
+    protected = discretion.enabled()
     owners = sorted(owner_subjects())
     order = [s for s in people if s in db]
     q = str(query)
     for s, p in db.items():
-        if s not in order and any(len(a) >= 2 and a in q for a in p.get("aliases") or []):
+        if not protected and s not in order and any(len(a) >= 2 and a in q for a in p.get("aliases") or []):
             order.append(s)
     order += [s for s in subjects if s in db and s not in order]
     out, total, friends = [], 0, 0
-    for s in owners + [s for s in order if s not in owners]:
+    candidates = list(dict.fromkeys(owners + order))
+    sources = item_sources(item for subject in candidates for item in db.get(subject, {}).get('items') or [])
+    for s in candidates:
         p = db.get(s) or {}
         owner = s in owners
-        card = card_for(p, key, owner, cfg, now, homes)
+        if protected:
+            p = {**p, 'aliases': [], 'mine': ''}
+        item = preferred['item'] if preferred and preferred['subject'] == s else None
+        card = card_for(p, key, owner, cfg, now, homes, proactive=proactive, sources=sources, preferred=item)
         if not (card or p.get("mine")):
             continue
         if not owner:
@@ -712,6 +800,9 @@ def cast(subjects: list[str], key: str | None = None) -> list[dict]:
     cfg, now = _cfg(), time.time()
     homes = _homes() if key else set()
     db = all_people()
+    if discretion.enabled():
+        key = None
+        db = {subject: {'items': person.get('items') or []} for subject, person in db.items()}
     out = []
     for s in subjects[:6]:
         s = str(s)
@@ -720,7 +811,7 @@ def cast(subjects: list[str], key: str | None = None) -> list[dict]:
         p = db.get(s) or {}
         owner = is_owner(s)
         out.append({"subject": s, "aliases": p.get("aliases") or [], "mine": p.get("mine", ""),
-                    "card": card_for(p, key, owner, cfg, now, homes) if p else "", "owner": owner})
+                    "card": card_for(p, key, owner, cfg, now, homes, proactive=True) if p else "", "owner": owner})
     return out
 
 
@@ -736,7 +827,3 @@ def migrate_all(complete, bot: str = "鱼妹", dry_run: bool = False) -> dict:
         except Exception as exc:  # noqa: BLE001 - this card stays as it was
             done[s] = {"ok": False, "error": str(exc)}
     return done
-
-
-def dump_json() -> str:
-    return json.dumps(all_people(), ensure_ascii=False, indent=1)

@@ -221,6 +221,18 @@ await test('桥接：读过的文章记下来，以后再打开插一句【看�
   } finally { await h.close(); }
 });
 
+await test('允许自己歇下时不凑时长，明确答应的时长仍然有效', async () => {
+  const bridge = await bridgeHarness({ config: { socialV2: { proactive: { voluntaryRest: true } } } });
+  try {
+    const state = bridge.getSocialV2State('play:main');
+    await bridge.sendWakePromptV2('play:main', 'proactiveCheck');
+    assert.equal(state.freeTime.minUntil, 0);
+    assert.equal(bridge.freeTimeTooShortV2(state), 0);
+    bridge.extendFreeTimeForRequestV2(state, { minutes: 15, note: '再玩一局' });
+    assert.ok(state.freeTime.minUntil > Date.now());
+  } finally { await bridge.close(); }
+});
+
 await test('桥接：被托去办的事办完就行，不劝她多玩', async () => {
   const h = await bridgeHarness({ config: { socialV2: { proactive: { sessionMinutes: [60, 60] } } } });
   try {

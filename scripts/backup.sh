@@ -5,6 +5,7 @@
 # 备份里有模型 API Key、OneBot token 和 QQ 登录态，注意保管，不要上传到公开的地方。
 # SnowLuma 在运行时备份它的卷可能拿到写了一半的数据，最好先 docker compose stop snowluma。
 set -eu
+umask 077
 
 cd "$(dirname "$0")/.."
 # 和 docker-compose.yml 顶部的 name: 一致
@@ -21,6 +22,11 @@ for vol in $VOLUMES; do
   # BACKUP_SKIP_ATTACHMENTS=1：dsh-home 不带会话里的图（每周自动的那份，图另外按文件增量备份，见 backup-auto.sh）
   set --
   case "$vol" in
+    extras-state)
+      sh scripts/backup-extras.sh "${PROJECT}_${vol}" >"$OUT/${vol}.tar.gz.part"
+      gzip -t "$OUT/${vol}.tar.gz.part"
+      mv "$OUT/${vol}.tar.gz.part" "$OUT/${vol}.tar.gz"
+      continue ;;
     sandbox-browser)
       for c in 'Default/Cache' 'Default/Code Cache' 'Default/GPUCache' 'Default/Service Worker/CacheStorage' \
         'Default/Service Worker/ScriptCache' 'Default/DawnGraphiteCache' 'Default/DawnWebGPUCache' \

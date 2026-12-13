@@ -12,7 +12,7 @@ sys.path.insert(0, '/opt/extras')
 import memory  # noqa: E402
 import people  # noqa: E402
 import selfprofile  # noqa: E402
-from store import home_groups, owner_subjects  # noqa: E402
+from store import home_groups, load_json, owner_subjects, state_path  # noqa: E402
 
 DAY = 86400
 now = time.time()
@@ -21,7 +21,15 @@ mc = memory._cfg()
 pc = people._cfg()
 owners = set(owner_subjects())
 entries = memory._load()["entries"]
-archive = json.load(open('/data/memory-archive.json', encoding='utf-8')).get('entries', [])
+archive = memory._load_archive()['entries']
+pending = load_json(state_path('digest.json'), {}).get('pending', {})
+if pending:
+    oldest = max(now - item.get('first', now) for item in pending.values())
+    failed = sum(1 for item in pending.values() if item.get('fails'))
+    total = sum(item.get('count', 0) for item in pending.values())
+    info.append(f'聊天整理待处理 {len(pending)} 处、{total} 条，最早 {int(oldest / 60)} 分钟前')
+    if failed:
+        warn.append(f'聊天整理有 {failed} 处在失败重试，检查翻页和模型服务')
 
 
 def kind(e):
@@ -86,6 +94,13 @@ if valuable:
 # 人物卡：唤醒时真正给她的那份丢了几条（主人在私聊、群友在家里的群里看，看得最全的地方）
 cards = []
 db = people.all_people()
+available = {row['id'] for row in entries + archive if row.get('archiveReason') != 'forgot'}
+references = [set(item['from']) for card in db.values() for item in card.get('items', [])
+              if item.get('from') and people.alive(item, pc, now)]
+partial = sum(not refs <= available for refs in references)
+missing = sum(refs.isdisjoint(available) for refs in references)
+if partial:
+    info.append(f'人物卡依据不全 {partial} 条，其中 {missing} 条无法从活跃库或常规存档追溯')
 homes = home_groups()
 home_key = f"group:{sorted(homes)[0]}" if homes else None
 for subject, p in db.items():
@@ -112,7 +127,7 @@ if friend_lost:
 
 # 成长档案：每栏字数、条数离上限
 sc = selfprofile._cfg()
-prof = json.load(open('/data/self-profile.json', encoding='utf-8'))
+prof = load_json(state_path('self-profile.json'), {})
 profile = []
 for sec, lim in sc['secChars'].items():
     live = [i for i in prof.get('items', []) if i.get('sec') == sec and i.get('status') not in ('faded', 'removed')]
@@ -124,7 +139,7 @@ for sec, lim in sc['secChars'].items():
     elif chars >= lim * float(sc['trimFrom']):
         info.append(f"成长档案 {sec} {chars}/{lim} 字（到了能精简的线）")
 
-fig = json.load(open('/data/figures.json', encoding='utf-8'))
+fig = load_json(state_path('figures.json'), {})
 fcards = fig.get('cards') or {}
 fl = list(fcards.values()) if isinstance(fcards, dict) else fcards
 figures = {'cards': len(fl), 'faded': sum(1 for c in fl if c.get('faded')),

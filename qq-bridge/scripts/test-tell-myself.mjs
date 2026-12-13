@@ -62,6 +62,20 @@ async function fixture(run, socialV2 = {}) {
   finally { if (server) await new Promise((resolve) => server.close(resolve)); await h.close(); }
 }
 
+await test('保护模式仅展示复核通过的捎话，未经批准的转发不投递', () => fixture(async ({ h, tell, say, call }) => {
+  say(PRIV, '42', '帮我捎个话', true);
+  await tell(PRIV, { to: HOME, note: '没有复核的旧消息' });
+  h.cfg.socialV2.memoryPrivacy = { enabled: true };
+  assert.equal(h.tellPromptLineV2(HOME), '');
+  assert.equal((await tell(PRIV, { to: HOME, note: '私下说的' })).status, 403);
+  assert.equal((await call('/api/socialV2/send-elsewhere', PRIV, { to: HOME, messages: ['私下说的'] })).status, 403);
+  h.app.relayAllowedV2 = async (key, targets) => key === PRIV && targets.length === 1 && targets[0] === HOME;
+  assert.equal((await tell(PRIV, { to: HOME, note: '获准转达的提醒' })).status, 200);
+  const prompt = h.tellPromptLineV2(HOME);
+  assert.match(prompt, /获准转达的提醒/);
+  assert.doesNotMatch(prompt, /旧消息|私下说的/);
+}));
+
 await test('只能从私聊和家里的群捎：大群、play 都拒', () => fixture(async ({ h, tell, say }) => {
   say(BIG, '42', '鱼妹 别玩了', true);
   let r = await tell(BIG, { to: PRIV, note: '先不玩了' });

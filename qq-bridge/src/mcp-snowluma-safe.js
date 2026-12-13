@@ -7,6 +7,9 @@
 //   allow.groups / allow.private，否则拒绝 —— agent 只能往被允许的地方发消息。
 // - 所有调用走 OneBot HTTP API（httpUrl + accessToken）。
 import fs from 'node:fs';
+import { lookupTool } from './capabilities/registry.js';
+import { disabledReason } from './capabilities/policy.js';
+import { capabilitiesFor, parametersOf } from './qq-capabilities.js';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,8 +20,8 @@ import { z } from 'zod';
 // SENSITIVE_RE 校验）：所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现一遍。
 // 这里 import 只用于「出站审计口径一致」的说明，不在 MCP 内做拦截——
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
-import { SENSITIVE_RE } from './sensitive.js';
-import { serializeModelData } from './qq-model-view.js';
+import { deliveryError, serializeModelData } from './qq-model-view.js';
+import { intentEnabled, speechPlanDescription } from './speech-contract.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -147,7 +150,7 @@ async function agentApi(path, init = {}) {
   let body = null;
   try { body = await res.json(); } catch { body = null; }
   if (!res.ok) {
-    throw new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    throw new Error(deliveryError(body, errorText(body?.error, `桥接 API HTTP ${res.status}`)));
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
@@ -273,64 +276,13 @@ const server = new McpServer({ name: 'snowluma-safe', version: '0.2.0-r4' });
 //
 // 这里用一个注册过滤器统一处理：开关关闭 ⇒ 该工具根本不注册 ⇒ 既省 token 又不给模型误调的机会。
 // DSH 在启动时读取工具清单，所以关掉/打开后需要重启 DSH 才会刷新（控制台面板已注明）。
-//
-// qq_send_group_message / qq_send_private_message / qq_reply 不在其中，只在调用时由桥接校验。
-const TOOL_CONFIG_FLAGS = {
-  qq_get_prompt: 'getPrompt',
-  qq_get_unread_messages: 'getUnread',
-  qq_get_recent_messages: 'getRecent',
-  qq_social_state: 'socialState',
-  qq_mark_read: 'markRead',
-  qq_set_wake_config: 'setWakeConfig',
-  qq_send_burst: 'sendBurst',
-  qq_send_message: 'sendMessage',
-  qq_wait_for_messages: 'waitMessages',
-  qq_report_feedback: 'feedback',
-  qq_get_my_recent_messages: 'getMyRecent',
-  qq_get_message_detail: 'getMessageDetail',
-  qq_get_active_members: 'getActiveMembers',
-  qq_memory_append: 'memory',
-  qq_memory_query: 'memory',
-  qq_memory_remove: 'memory',
-  qq_memory_clear: 'memory',
-  qq_slang_query: 'slangQuery',
-  qq_slang_submit: 'slangSubmit',
-  qq_send_voice: 'sendVoice',
-  qq_list_voices: 'sendVoice',
-  // 下面这些曾经漏登记。漏一个不是"多注册一个工具"那么轻：桥接那边按 `v2ToolEnabled(flag)`
-  // 在**调用期**一律 403，而这里不登记就等于"控制台显示已关闭、模型每次请求仍收到它的完整
-  // 描述与参数 schema，然后调用它、再拿到 403"——既白烧 token（本文件开头 176 行起就是为省这份
-  // token 才改注册期过滤的），又诱导模型误调。`qq_set_sticker_remark` 默认就是 `false`
-  // （见 bridge.js 的 socialV2.tools 默认表），所以此前它一直是"默认关闭却仍然可见"。
-  qq_send_poke: 'sendPoke',
-  qq_get_message_images: 'getImages',
-  qq_get_forward_msg: 'getForwardMsg',
-  qq_list_stickers: 'listStickers',
-  qq_get_sticker_image: 'getStickerImage',
-  qq_send_sticker: 'sendSticker',
-  qq_collect_sticker: 'collectSticker',
-  qq_get_self_image: 'getSelfImage',
-  qq_peek_play: 'peekPlay',
-  qq_sticker_note: 'stickerNote',
-  qq_set_sticker_remark: 'setStickerRemark',
-  qq_send_screenshot: 'sendScreenshot',
-  qq_send_meme: 'sendMeme',
-  qq_go_play: 'goPlay',
-  qq_set_mood: 'setMood',
-  qq_go_to_sleep: 'goToSleep',
-  qq_remind_me: 'remindMe',
-  qq_tell_myself: 'tellMyself',
-  qq_send_elsewhere: 'sendElsewhere',
-  qq_draw: 'draw',
-  qq_make_video: 'video',
-  qq_get_file_page: 'files',
-};
 const disabledTools = [];
 {
   const registerTool = server.tool.bind(server);
   server.tool = (name, ...rest) => {
-    const flag = TOOL_CONFIG_FLAGS[name];
-    if (flag && cfg.socialV2?.tools?.[flag] === false) {
+    const flag = lookupTool(name)?.flag;
+    if (!flag && name !== 'qq_status') throw new Error(`未登记的 QQ 工具：${name}`);
+    if (flag && disabledReason(flag, cfg)) {
       disabledTools.push(`${name}(${flag})`);
       return undefined;
     }
@@ -590,18 +542,27 @@ server.tool(
 
 server.tool(
   'qq_send_message',
-  '统一发送工具：可发一条或多条，可引用某条消息，条间隔按字数自动算。注意：字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。只有以下情况才需要传 replyToMessageId 引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。' + HUMAN_SEND_NOTE + HOLD_SEND_NOTE,
+  capabilitiesFor('chat').find(cap => cap.name === 'qq_send_message').description(cfg),
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('要发送的内容：字符串=一条；数组=分多条'),
-    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
+    verbatim: z.boolean().optional().describe('要求原话、转述或逐字发送时填 true，跳过口语调整。结果有 spoken 时以它为实际发言。'),
+    ...(intentEnabled(cfg.socialV2?.speech) ? {
+      speechPlan: z.object({
+        intent: z.string(), tone: z.string(), facts: z.array(z.string()).optional(),
+        allowedAddress: z.array(z.string()).optional(), avoid: z.array(z.string()).optional(),
+      }).optional().describe(speechPlanDescription),
+    } : {}),
+    ...(disabledReason('reply', cfg) ? {} : {
+      replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
+    }),
     atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）'),
     gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=随机；fixed=固定间隔；byLength=按字数计算'),
     gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
     gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）')
   },
-  async ({ key, token, messages, replyToMessageId, atUserId, gapMode, gapMs, gaps }) => {
+  async ({ key, token, messages, verbatim, speechPlan, replyToMessageId, atUserId, gapMode, gapMs, gaps }) => {
     try {
       let finalMessages = messages;
       if (typeof finalMessages === 'string') {
@@ -623,7 +584,7 @@ server.tool(
       }
       const data = await agentApi('/api/socialV2/send-message', {
         method: 'POST',
-        body: JSON.stringify({ key, messages: finalMessages, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps }),
+        body: JSON.stringify({ key, messages: finalMessages, verbatim, speechPlan, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000
       });
@@ -634,7 +595,7 @@ server.tool(
   }
 );
 
-if (cfg.socialV2?.tools?.sendPoke !== false) {
+{
   server.tool(
     'qq_send_poke',
     '发送 QQ 拍一拍（群聊/私聊）。适合用“戳一下”代替一句废话、提醒对方、自然回应别人的拍一拍，或偶尔主动戳一下正在聊的人/熟人——这样更拟真；但别频繁，真人不会一直戳人。群聊必须传 targetUserId（要拍的群友 QQ 号，可从 qq_get_active_members / qq_get_message_detail 的 userId 获取）；私聊可不传 targetUserId（默认拍当前私聊对象）。要带会话令牌 token。',
@@ -766,16 +727,18 @@ server.tool(
   }
 );
 
+const appendCapability = capabilitiesFor('chat').find(cap => cap.name === 'qq_memory_append');
+const appendFields = parametersOf(appendCapability, cfg).properties;
 server.tool(
   'qq_memory_append',
-  '记录一条轻量记忆：activeTopic=进行中的话题；pendingThought=你想说但还没说的话；memberImpression=对某位群友的印象。记忆会持久化，并在后续唤醒/qq_get_prompt 中自动出现。',
+  appendCapability.description(cfg),
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression']).describe('记忆类别'),
-    content: z.string().describe('记忆内容，例如话题、想说的话、对某人的印象标签'),
+    category: z.enum(appendFields.category.enum).describe('记忆类别'),
+    content: z.string().describe(appendFields.content.description),
     extra: z.object({
-      target: z.string().optional().describe('memberImpression 时的群友名字/昵称'),
+      ...(appendFields.extra.properties.target ? { target: z.string().optional().describe(appendFields.extra.properties.target.description) } : {}),
       participants: z.array(z.string()).optional().describe('activeTopic 的参与者列表'),
       pendingQuestion: z.string().optional().describe('activeTopic 里还没问出口的问题'),
       motivation: z.string().optional().describe('pendingThought 的动机，如 curiosity/sociability'),
@@ -905,7 +868,7 @@ server.tool(
 );
 
 // ── 图片/表情查看工具（一代/二代仿真共用） ─────────────────────────────────
-if (cfg.socialV2?.tools?.getImages !== false) {
+{
   server.tool(
     'qq_get_message_images',
     '获取指定 QQ 消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情包]、[表情] 或 hasMedia=true 时调用；你自己发过的画（[画:…]）和截图（[截图:…]）也能用它再看一眼。表情包是对方在用图说话，看它是为了明白对方想表达什么，不是为了评价画面。支持一条消息里的多张图片/表情；要带会话令牌。',
@@ -951,7 +914,7 @@ if (cfg.socialV2?.tools?.getImages !== false) {
 }
 
 // ── 表情包体系工具（二代仿真模式） ─────────────────────────────────────────
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listStickers !== false) {
+{
   server.tool(
     'qq_list_stickers',
     '查看 QQ 账号上已收藏的表情包（自定义表情）列表：包含 emoji_id、备注 desc、本地笔记 localNote、标签 tags、使用次数等。可通过 query 按备注/笔记/标签搜索；无备注的表情可以先调用 qq_get_sticker_image 看图理解，再用 qq_sticker_note 记下含义。刚新增/删除表情后如需立即同步，请传 refresh=true。',
@@ -980,7 +943,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listSticker
   );
 }
 
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.getStickerImage !== false) {
+{
   server.tool(
     'qq_get_sticker_image',
     '获取指定收藏表情的图片内容并直接以图像返回给模型（视觉模型可“看懂”）。当 qq_list_stickers 返回的表情 desc/localNote 为空、或你想确认表情实际长什么样时调用。stickerId 可用 qq_list_stickers 返回的 id / md5 / url。',
@@ -1008,7 +971,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.getStickerI
   );
 }
 
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker !== false) {
+{
   server.tool(
     'qq_send_sticker',
     '在指定会话发送一个 QQ 收藏表情包（自定义表情）。stickerId 用 qq_list_stickers 返回的 id / md5 / url。注意：一条消息只能是一张表情，不能在同一气泡里附带文字；想说的话请先用 qq_send_message / qq_reply 作为单独气泡发送，再单独发这张表情。需要引用/点名时可用 replyToMessageId / atUserId（群聊）。真人偶尔用表情包很自然，但别刷屏。',
@@ -1215,15 +1178,16 @@ server.tool(
     minutes: z.number().optional().describe('多少分钟以后（1~2880）'),
     at: z.string().optional().describe('或者到几点，24 小时制 HH:MM，比如 "20:30"；已经过了就是明天这个点'),
     cancel: z.string().optional().describe('不用提醒了：填那条的 id，或者 "all" 把这里的都取消'),
+    done: z.string().optional().describe('已经确认兑现：填这条约定的 id，不再重复提醒'),
     waitFor: z.string().optional().describe('等谁：QQ 号最准，也可以填群名片/昵称或“爸爸”“妈妈”'),
     waitWords: z.string().optional().describe('等他说什么，几个词用逗号隔开，比如 "晚安,睡了,去睡"；不填就是他一说话就叫你'),
     waitIn: z.string().optional().describe('只看哪个会话（key），"any" 是哪里都算；不填时私聊只看这里，群里哪里都算')
   },
-  async ({ key, token, note, minutes, at, cancel, waitFor, waitWords, waitIn }) => {
+  async ({ key, token, note, minutes, at, cancel, done, waitFor, waitWords, waitIn }) => {
     try {
       const data = await agentApi('/api/socialV2/remind', {
         method: 'POST',
-        body: JSON.stringify({ key, note: note || '', ...(minutes ? { minutes } : {}), ...(at ? { at } : {}), ...(cancel ? { cancel } : {}), ...(waitFor ? { waitFor, waitWords: waitWords || '', waitIn: waitIn || '' } : {}) }),
+        body: JSON.stringify({ key, note: note || '', ...(minutes ? { minutes } : {}), ...(at ? { at } : {}), ...(cancel ? { cancel } : {}), ...(done ? { done } : {}), ...(waitFor ? { waitFor, waitWords: waitWords || '', waitIn: waitIn || '' } : {}) }),
         headers: { 'x-agent-token': token },
         timeoutMs: 30000
       });
@@ -1292,7 +1256,7 @@ server.tool(
   }
 );
 
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectSticker !== false) {
+{
   server.tool(
     'qq_collect_sticker',
     '收藏当前会话里别人发的一张表情/图片到你的 QQ 收藏表情，并可写一句简短备注（写它表达什么，如“不想干活”“得意坏笑”）和用法 usage（什么时候发）。messageId 用 qq_get_unread_messages / qq_get_recent_messages 返回的 messageId 或 seq。看到别人发了好用的表情包、或者你想表达的意思收藏里还没有合适的，就收一张，收藏多了才不会老发那几张（同一张别重复收）；收藏后你可以在 qq_list_stickers 里看到并继续使用。',
@@ -1319,7 +1283,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
   );
 }
 
-if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !== false) {
+{
   server.tool(
     'qq_send_voice',
     '在指定会话发一条 QQ 语音（把语音库里准备好的音频当语音条发出去）。voice 传 qq_list_voices 返回的 name（文件名，可带子目录），也可以直接传语音库里的文件名（不带扩展名也能匹配）。注意：① 只能发语音库（qq-bridge/audio/）里的文件，不能发任意本地路径，也不能发 URL/base64；② 受时长与频率上限约束（见 qq_list_voices 的 limits），超限会被拒绝；③ 语音是「开口说话」的强表达，别滥用，闲聊里偶尔发一条即可；④ 返回的 verified=true 表示已经用 get_msg 回读到这条消息的 record 段（语音确实落地了）—— 只有 verified=true 才能对用户说你发了语音；⑤ readback 只对「收到的」语音有意义（QQ 会转写别人的语音），自己发的语音一般拿不到转写文本，默认关闭，别依赖它。',
@@ -1374,7 +1338,7 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
   );
 }
 
-if (cfg.socialV2?.tools?.getSelfImage !== false) {
+{
   server.tool(
     'qq_get_self_image',
     '看你自己现在的 QQ 头像（实时从 QQ 拉取），顺带附一张人设形象图（那不是头像）。被问“你头像是什么/你长什么样”时，先调用这个工具看清楚再说，不要凭印象编。',
@@ -1409,7 +1373,7 @@ if (cfg.socialV2?.tools?.getSelfImage !== false) {
 }
 
 // qqbot_agent：看一眼去玩的你在干什么（console-server 的 /api/socialV2/peek-play）。2026-11-29 托她去看番，爸爸问能看了吗，这边编了句“还在转圈”，那边早就在播了
-if (cfg.socialV2?.tools?.peekPlay !== false) {
+{
   const PEEK_KINDS = { think: '想', tool: '做', said: '自言自语', error: '出错', start: '开始一轮', end: '这轮完了' };
   server.tool(
     'qq_peek_play',
@@ -1484,7 +1448,7 @@ server.tool(
   }
 );
 
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.stickerNote !== false) {
+{
   server.tool(
     'qq_sticker_note',
     '给一个收藏表情记录你自己的理解/备注/标签/用法，供以后选择表情时参考。这是本地记忆，不会修改 QQ 账号的官方备注；适合对没有备注的表情看图后记住含义。最要紧的是 usage：它替你说什么话、什么时候发（“被说中了得意”“不想干活”），别只记长相。',
@@ -1515,7 +1479,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.stickerNote
   );
 }
 
-if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.setStickerRemark !== false) {
+{
   server.tool(
     'qq_set_sticker_remark',
     '修改 QQ 账号里收藏表情的官方备注（desc）。这是写操作，会直接影响 QQ 账号的表情备注；仅在管理员明确允许（socialV2.tools.setStickerRemark=true）时可用。一般优先用 qq_sticker_note 记录自己的理解，不要随意改官方备注。',
@@ -1541,7 +1505,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.setStickerR
 }
 
 // ── 合并转发消息查看工具（二代仿真模式） ────────────────────────────────────
-if (cfg.socialV2?.tools?.getForwardMsg !== false) {
+{
   server.tool(
     'qq_get_forward_msg',
     '查看当前会话中出现的合并转发消息/聊天记录内容（只读）。当消息文本里出现 `[转发消息 id=...]`，或 `qq_get_unread_messages` / `qq_get_recent_messages` / `qq_get_message_detail` 返回的某条消息带 `forwardIds` / `hasForward: true` 时调用。只能查看当前会话确实收到过的转发消息 id，不能任意读取。返回内容会包含每条消息的 text、media（图片/表情元数据）与 nestedForwardIds；如果合并转发里有图片，工具会直接把最多 5 张图片以图像内容返回给视觉模型；如果里面有嵌套合并转发，会附带嵌套转发 id 和前几条预览，必要时可继续用本工具查看嵌套 id。',

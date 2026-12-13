@@ -86,18 +86,20 @@ export function createVideo(app) {
       method: 'POST', headers,
       body: JSON.stringify({ model: c.model, prompt: `${c.style ? `${c.style}\n` : ''}${entry.prompt}${cast}`, seconds: String(entry.seconds), size: c.size }),
       signal: AbortSignal.timeout(60000),
-    });
+    }).catch(error => { throw Object.assign(error, { resultUnknown: true }); });
     const created = await res.json().catch(() => ({}));
     const id = String(created?.id || created?.task_id || '');
     if (!res.ok || !id) {
       const msg = failMsg(created, res.status);
-      throw Object.assign(new Error(`${c.model}：${msg}`), { refused: REFUSED_RE.test(msg) });
+      throw Object.assign(new Error(`${c.model}：${msg}`), {
+        refused: REFUSED_RE.test(msg), resultUnknown: res.ok || res.status === 408 || res.status >= 500,
+      });
     }
     entry.taskId = id;
     saveSocialV2State();
     let videoUrl = '';
     while (!videoUrl) {
-      if (Date.now() > deadline) throw new Error(`${Math.round(c.timeoutMs / 1000)} 秒没做完`);
+      if (Date.now() > deadline) throw Object.assign(new Error('等待视频任务超时'), { resultUnknown: true });
       await new Promise((resolve) => setTimeout(resolve, c.pollMs));
       let data;
       try {
@@ -105,7 +107,7 @@ export function createVideo(app) {
         data = await r.json().catch(() => ({}));
         if (!r.ok && r.status !== 404 && r.status < 500) throw Object.assign(new Error(failMsg(data, r.status)), { fatal: true });
       } catch (error) {
-        if (error?.fatal) throw error;
+        if (error?.fatal) throw Object.assign(error, { resultUnknown: true });
         continue; // 查的时候网络抖了，接着查
       }
       const status = String(data?.status || '').toLowerCase();

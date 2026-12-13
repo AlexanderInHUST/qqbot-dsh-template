@@ -19,7 +19,9 @@ import time
 
 import httpx
 
+import associations
 import consolidate
+import discretion
 import memory
 from store import LOCK, bridge_config, extras_config, home_groups, load_json, outside, save_json, state_path
 
@@ -73,7 +75,7 @@ def conversations() -> list[str]:
     return keys
 
 
-def fetch(key: str, since: float, pages: int = 10) -> list[dict]:
+def fetch(key: str, since: float, pages: int = 200) -> list[dict]:
     """Messages of a conversation newer than `since` (plus a few older ones), oldest first.
     Pages backwards with the oldest message's message_id as the anchor: SnowLuma ignores
     message_seq, so paging by it returned the same newest 100 every time and a busy group's
@@ -91,11 +93,15 @@ def fetch(key: str, since: float, pages: int = 10) -> list[dict]:
             seen.add(m.get("message_id"))
         out += fresh
         if not fresh:
+            if len(batch) >= body["count"]:
+                raise RuntimeError("聊天记录翻页没有前进，保留原进度")
             break
         oldest = min(fresh, key=lambda m: (m.get("time", 0), m.get("message_seq", 0)))
-        if oldest.get("time", 0) <= since:
+        if oldest.get("time", 0) < since:
             break
         anchor = oldest.get("message_id")
+    else:
+        raise RuntimeError(f"翻了 {pages} 页仍未到上次整理位置，保留原进度")
     out.sort(key=lambda m: (m.get("time", 0), m.get("message_seq", 0)))
     return out
 
@@ -234,19 +240,21 @@ VERIFY = """下面是从一段 QQ 聊天记录里整理出来、准备存进聊�
 {items}"""
 
 
-def _card_lines(subjects) -> str:
+def _card_lines(subjects, key=None) -> str:
     """What friends' cards already say (their facts move into the card and out of memory after a few days,
     so without this the digest would note the same things again)."""
     import people
     if not people.enabled():
         return ""
     out, pc, now = [], people._cfg(), time.time()
-    for s in sorted(subjects):
-        if not memory.is_friend(s):
-            continue
-        p = people.get(s) or {}
-        for it in p.get("items") or []:
-            if people.alive(it, pc, now):
+    db = people.all_people()
+    cfg = memory._cfg()
+    cards = {subject: db[subject].get('items') or [] for subject in sorted(subjects)
+             if subject in db and memory.is_friend(subject, cfg)}
+    sources = people.item_sources(item for items in cards.values() for item in items)
+    for s, items in cards.items():
+        for it in people.current_items(items, sources):
+            if people.alive(it, pc, now) and (not key or discretion.permits(it, key)):
                 out.append(f"- ({s}) {it.get('sec', '')}：{str(it.get('text', ''))[:100]}")
     return "\n".join(out[:60])
 
@@ -256,7 +264,8 @@ def _parse(text: str) -> dict:
     data = json.loads(text[start:end + 1])
     if not isinstance(data, dict):
         raise ValueError("not an object")
-    return {k: [op for op in data.get(k) or [] if isinstance(op, dict)] for k in ("rules", "facts", "feedback", "milestones")}
+    return {k: [op for op in data[k] if isinstance(op, dict)] if isinstance(data.get(k), list) else []
+            for k in ("rules", "facts", "feedback", "milestones", "episodes")}
 
 
 def tech_reason(text: str, cfg: dict | None = None) -> str | None:
@@ -292,7 +301,7 @@ def verify(facts: list[dict], line_text: dict, bot: str) -> list[dict]:
         {**facts[i], "_verifyDropped": True} for i in sorted(dropped)]
 
 
-def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False) -> dict:
+def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False, *, checkpoint=None) -> dict:
     """Ask the LLM for memory changes about `new` and apply the ones that check out.
     dry_run: check everything but write nothing (for comparing prompts on real history)."""
     import people as people_mod
@@ -300,7 +309,7 @@ def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False
     bc = bridge_config()
     owner, bot = owners(bc), _bot_id()
     kind, _, num = key.partition(":")
-    lines, speaker_of, new_rows, line_text, line_time = [], {}, set(), {}, {}
+    lines, speaker_of, new_rows, line_text, line_time, line_ids = [], {}, set(), {}, {}, {}
     people = set()
     names: dict[str, list[str]] = {}
     by_id = {str(m.get("message_id")): m for m in context + new}
@@ -337,21 +346,24 @@ def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False
         is_new = i > len(context)
         if is_new:
             new_rows.add(i)
+            if m.get("message_id") is not None:
+                line_ids[i] = str(m["message_id"])
         speaker_of[i] = uid
         line_time[i] = float(m.get("time") or 0)
         stamp = time.strftime("%m-%d %H:%M", time.localtime(m.get("time", 0)))
         lines.append(f"[{i}] {'新' if is_new else '旧'} {stamp} {who}：{render(m, quoted)}")
         line_text[i] = lines[-1]
-    if not dry_run and people_mod.enabled():
-        people_mod.see_names(names)
     group_subject = f"group:{num}" if kind == "group" else "（私聊，没有群）"
     fact_subjects = {"self"} | people | ({f"group:{num}"} if kind == "group" else set())
     existing = memory.entries_for(list(fact_subjects | {memory.RULES}))
+    protected = discretion.enabled()
+    if protected:
+        existing = [entry for entry in existing if discretion.permits(entry, key)]
     rules = [e for e in existing if e["subject"] == memory.RULES]
     facts = [e for e in existing if e["subject"] != memory.RULES and e["subject"] != "self"]
     # 她说过的自己（trait）全给（改口了要能 update 那条），别的她自己的事给最新的 15 条
     mine = sorted((e for e in existing if e["subject"] == "self"), key=lambda e: -e["updated"])
-    facts += [e for e in mine if e.get("kind") == "trait"][:40] + [e for e in mine if e.get("kind") != "trait"][:15]
+    facts += [e for e in mine if e.get("kind") == "trait"] + [e for e in mine if e.get("kind") != "trait"][:15]
     where = f"QQ 群 {num}" if kind == "group" else f"和 qq:{num} 的私聊"
     v2 = cfg.get("antiPollution", True)
     scope_of = lambda e: "到哪儿都适用" if not e.get("scope") else "、".join(e["scope"])  # noqa: E731
@@ -361,18 +373,30 @@ def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False
         facts="\n".join(f"- [{e['id']}] ({e['subject']}{'，lasting' if e.get('kind') == 'trait' else ''}) {e['text']}"
                          for e in facts) or "（没有）",
         lines="\n".join(lines),
-        **({"cards": _card_lines(fact_subjects) or "（没有）",
+        **({"cards": _card_lines(fact_subjects, key if protected else None) or "（没有）",
             "strictness": STRICT_OUTSIDE if outside(key, home_groups()) else STRICT_HOME} if v2 else {}),
     )
-    ops = _parse(consolidate.digest_complete(prompt))
+    previous = []
+    if v2:
+        prompt += ('\n对 facts 新增和改写附 basis：亲述、共同见证、转述或未确认。结合语境判断，转述和不确定性须在正文保留，'
+                   '猜测不能当事实。明确写出谁做的；依据消息日期将相对时间换成明确日期，不能确定就不猜。改约要标明新安排取代旧安排。')
+        if associations.enabled(key):
+            previous = associations.moments(memory._load(), key)[-48:]
+            prompt += associations.instructions(previous)
+    ops = _parse(consolidate.digest_complete(prompt + (discretion.DIGEST if protected else '')))
     if v2 and cfg.get("verify") and ops["facts"]:
         ops["facts"] = verify(ops["facts"], line_text, bc.get("botName") or "鱼妹")
-    result = apply(ops, key, owner, speaker_of, new_rows, fact_subjects, {e["id"]: e for e in existing}, bot,
-                   strict=v2, dry_run=dry_run, line_time=line_time)
-    touched = [s for s in result.pop("_subjects", []) if s.startswith("qq:")]
-    if dry_run or not people_mod.enabled():
-        return result
-    due = people_mod.bump(touched) if touched else []
+    with LOCK:
+        if not dry_run and people_mod.enabled():
+            people_mod.see_names(names)
+        result = apply(ops, key, owner, speaker_of, new_rows, fact_subjects, {e["id"]: e for e in existing}, bot,
+                       strict=v2, dry_run=dry_run, line_time=line_time, line_ids=line_ids, previous=previous)
+        touched = [s for s in result.pop("_subjects", []) if s.startswith("qq:")]
+        if not dry_run and checkpoint:
+            checkpoint(result)
+        if dry_run or not people_mod.enabled():
+            return result
+        due = people_mod.bump(touched) if touched else []
     for s in due:
         try:
             people_mod.rewrite(s, consolidate.digest_complete, bc.get("botName") or "鱼妹")
@@ -383,7 +407,8 @@ def digest(key: str, context: list[dict], new: list[dict], dry_run: bool = False
 
 
 def apply(ops: dict, key: str, owner, speaker_of: dict, new_rows: set, fact_subjects: set,
-          existing: dict, bot: str, strict: bool = True, dry_run: bool = False, line_time: dict | None = None) -> dict:
+          existing: dict, bot: str, strict: bool = True, dry_run: bool = False, line_time: dict | None = None,
+          line_ids: dict | None = None, previous=()) -> dict:
     """Validate every proposed change; the model's output is never trusted on its own.
     strict (antiPollution): facts about people / the group need a cited line from a human, and
     tech talk is refused; rule scopes are checked; owner feedback goes to feedback.json; a moment for her
@@ -394,11 +419,19 @@ def apply(ops: dict, key: str, owner, speaker_of: dict, new_rows: set, fact_subj
     done, rejected, subjects = [], [], []
     owner = {owner} if isinstance(owner, str) else set(owner)
     source = f"digest:{key}"
+    protected = discretion.enabled()
+
+    def privacy(op, subject=None):
+        return discretion.decision({**op, 'subject': subject}, key, speaker_of, new_rows, bot) if protected else None
     groups = {str(g) for g in bridge_config().get("allow", {}).get("groups", [])}
 
     def cited(op) -> list[int]:
         rows = op.get("from") or []
-        return [r for r in rows if isinstance(r, int)] if isinstance(rows, list) else []
+        return [r for r in rows if type(r) is int] if isinstance(rows, list) else []
+
+    def evidence(op):
+        return [{"key": key, "messageId": line_ids[row], "speaker": speaker_of[row], "time": (line_time or {}).get(row)}
+                for row in cited(op) if row in new_rows and row in (line_ids or {})]
 
     def owners_only(op) -> bool:
         rows = cited(op)
@@ -415,7 +448,8 @@ def apply(ops: dict, key: str, owner, speaker_of: dict, new_rows: set, fact_subj
             scope = memory.check_scope(op.get("scope"), groups) if strict and op.get("op") != "delete" else None
             if strict and op.get("op") == "update" and "scope" not in op:
                 scope = None  # keep the old scope
-            done.append(_apply_one(op, memory.RULES, existing, source, rules=True, scope=scope, dry_run=dry_run))
+            done.append(_apply_one(op, memory.RULES, existing, source, rules=True, scope=scope, dry_run=dry_run,
+                                   evidence=evidence(op), privacy=privacy(op)))
         except (ValueError, KeyError) as exc:
             rejected.append(("rule", op.get("op"), str(exc)))
     for op in ops.get("feedback", [])[:10] if strict else []:
@@ -444,6 +478,8 @@ def apply(ops: dict, key: str, owner, speaker_of: dict, new_rows: set, fact_subj
         if dry_run:
             done.append(f"milestone would add {item['date']}: {item['title']}")
             continue
+        if protected:
+            item['privacy'] = privacy(op)
         r = milestones.add(item, "owner")
         if r.get("ok"):
             done.append(f"milestone added {item['date']}: {item['title']}")
@@ -463,16 +499,26 @@ def apply(ops: dict, key: str, owner, speaker_of: dict, new_rows: set, fact_subj
         if strict and subject != "self" and all(speaker_of.get(r) == bot for r in rows):
             rejected.append(("fact", op.get("op"), f"只有机器人自己说的话做依据：{op.get('text', '')}"))
             continue
-        reason = tech_reason(" ".join(str(op.get("text", "")).split()), cfg) if strict and op.get("op") != "delete" else None
+        reason = tech_reason(' '.join(str(op.get('text', '')).split()), cfg) if strict and not protected and op.get('op') != 'delete' else None
         if reason:
             rejected.append(("fact", op.get("op"), f"{reason}：{op.get('text', '')}"))
             continue
         try:
             done.append(_apply_one(op, subject, existing, source, rules=False,
-                                   fact_subjects=fact_subjects, dry_run=dry_run))
+                                   fact_subjects=fact_subjects, dry_run=dry_run, evidence=evidence(op), privacy=privacy(op, subject)))
             subjects.append(subject)
         except (ValueError, KeyError) as exc:
             rejected.append(("fact", op.get("op"), str(exc)))
+    if strict and ops.get('episodes') and associations.enabled(key):
+        for op in ops['episodes'][:2]:
+            try:
+                refs = evidence(op)
+                if not refs or len(refs) != len(op.get('from') or []) or len(refs) > 32:
+                    raise ValueError('经历缺少可追溯的新消息')
+                policy = discretion.decision(op, key, speaker_of, new_rows, bot)
+                done.append(associations.record(key, op, refs, bot, policy, previous, dry_run))
+            except (KeyError, TypeError, ValueError) as exc:
+                rejected.append(('episode', op.get('op'), str(exc)))
     return {"applied": done, "rejected": rejected, "_subjects": subjects}
 
 
@@ -482,9 +528,10 @@ def _lasting(op: dict, subject: str) -> bool:
 
 
 def _apply_one(op: dict, subject: str, existing: dict, source: str, rules: bool, fact_subjects=(),
-               scope=None, dry_run: bool = False) -> str:
+               scope=None, dry_run: bool = False, evidence=None, privacy=None) -> str:
     kind = op.get("op")
     text = " ".join(str(op.get("text", "")).split())[:300]
+    basis = op.get('basis') if not rules and evidence and op.get('basis') in memory.BASES else None
     where = f" [{'、'.join(scope)}]" if rules and scope else ""
     if kind in ("add", "update") and dry_run:
         bad = memory.secret_reason(text) if rules else memory.rejection_reason(text)
@@ -496,20 +543,26 @@ def _apply_one(op: dict, subject: str, existing: dict, source: str, rules: bool,
         if dry_run:
             memory._check_subject(subject, rules)
             return f"{subject} would add{where}: {text}"
-        r = memory.note(subject, text, source, trusted=rules, scope=scope, trait=_lasting(op, subject))
+        r = memory.note(subject, text, source, trusted=rules, scope=scope, trait=_lasting(op, subject),
+                        evidence=evidence, privacy=privacy, basis=basis)
         return f"{subject} {'updated' if 'updated' in r else 'added'} {r.get('updated') or r.get('added')}{where}: {text}"
     target = existing.get(str(op.get("id", "")))
     if target is None or (target["subject"] == memory.RULES) != rules:
         raise ValueError("要改/删的那条不在给出的记忆里")
-    if kind == "update":
+    with LOCK:
         if not dry_run:
-            memory.update(target["id"], text, source, trusted=rules, scope=scope,
-                          trait=_lasting(op, target["subject"]))
-        return f"{target['subject']} {'would update' if dry_run else 'updated'} {target['id']}{where}: {text}"
-    if kind == "delete":
-        if not dry_run:
-            memory.forget(target["id"], trusted=rules)
-        return f"{target['subject']} {'would delete' if dry_run else 'deleted'} {target['id']}: {target['text']}"
+            current = memory.get(target["id"])
+            if not current or any(current.get(field) != target.get(field) for field in ("updated", "text", "scope")):
+                raise ValueError("整理期间记忆已变化，保留较新的版本")
+        if kind == "update":
+            if not dry_run:
+                memory.update(target["id"], text, source, trusted=rules, scope=scope,
+                              trait=_lasting(op, target["subject"]), evidence=evidence, privacy=privacy, basis=basis)
+            return f"{target['subject']} {'would update' if dry_run else 'updated'} {target['id']}{where}: {text}"
+        if kind == "delete":
+            if not dry_run:
+                memory.forget(target["id"], trusted=rules)
+            return f"{target['subject']} {'would delete' if dry_run else 'deleted'} {target['id']}: {target['text']}"
     raise ValueError(f"未知操作 {kind}")
 
 
@@ -517,15 +570,19 @@ def run_key(key: str, cfg: dict, now: float, force: bool = False) -> tuple[str, 
     """Digest one conversation. Returns (status, last result): "done" (caught up or nothing due),
     "failed" (QQ offline / LLM error; watermark kept, retry later) or "more" (busy group, still behind)."""
     result: object = None
+    with LOCK:
+        state = load_json(PATH, {"conversations": {}})
+        mark = state["conversations"].get(key)
+        if not mark:
+            mark = {"lastTime": now - cfg["backfillHours"] * 3600, "lastIds": []}
+            state["conversations"][key] = mark
+            save_json(PATH, state)
+    try:
+        msgs = fetch(key, mark["lastTime"])
+    except Exception as exc:
+        print(f"[digest] {key} 拉取聊天记录失败：{exc}", flush=True)
+        return "failed", f"fetch failed: {exc}"
     for _ in range(cfg["maxRoundsPerPoll"]):
-        with LOCK:
-            state = load_json(PATH, {"conversations": {}})
-        mark = state["conversations"].get(key) or {"lastTime": now - cfg["backfillHours"] * 3600, "lastIds": []}
-        try:
-            msgs = fetch(key, mark["lastTime"])
-        except Exception as exc:  # noqa: BLE001 - QQ offline etc.; try again later
-            print(f"[digest] {key} 拉取聊天记录失败：{exc}", flush=True)
-            return "failed", f"fetch failed: {exc}"
         is_new = lambda m: m.get("time", 0) > mark["lastTime"] or (  # noqa: E731
             m.get("time", 0) == mark["lastTime"] and m.get("message_id") not in mark["lastIds"])
         new = [m for m in msgs if is_new(m)][: cfg["maxBatch"]]
@@ -535,25 +592,36 @@ def run_key(key: str, cfg: dict, now: float, force: bool = False) -> tuple[str, 
         stale = now - new[0].get("time", 0) >= cfg["maxDelayMinutes"] * 60
         if not (force or quiet or stale or len(new) >= cfg["maxBatch"]):
             return "done", result
+        last = new[-1].get('time', 0)
+        ids = [msg.get('message_id') for msg in new if msg.get('time', 0) == last]
+        next_mark = {'lastTime': last, 'lastIds': (mark['lastIds'] if last == mark['lastTime'] else []) + ids}
+
+        def advance(outcome):
+            with LOCK:
+                state = load_json(PATH, {'conversations': {}})
+                if state['conversations'].get(key) != mark:
+                    raise RuntimeError('Concurrent digest changed the watermark')
+                state['conversations'][key] = next_mark
+                state['last'] = {'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'key': key,
+                                 'messages': len(new), 'result': outcome}
+                save_json(PATH, state)
+
         bot = _bot_id()
         if all(str(m.get("user_id")) == bot for m in new):
             result = "only my own messages"
+            advance(result)
         else:
             old = [m for m in msgs if not is_new(m)][-cfg["contextMessages"]:] if cfg["contextMessages"] else []
             try:
-                result = digest(key, old, new)
+                if LOCK.enabled:
+                    result = digest(key, old, new, checkpoint=advance)
+                else:
+                    result = digest(key, old, new)
+                    advance(result)
             except Exception as exc:  # noqa: BLE001 - keep the watermark, retry later
                 print(f"[digest] {key} 失败，下次重试：{exc}", flush=True)
                 return "failed", f"digest failed: {exc}"
-        last = new[-1].get("time", 0)
-        with LOCK:
-            state = load_json(PATH, {"conversations": {}})
-            ids = [m.get("message_id") for m in new if m.get("time", 0) == last]
-            if last == mark["lastTime"]:  # same second as the previous batch's end
-                ids = mark["lastIds"] + ids
-            state["conversations"][key] = {"lastTime": last, "lastIds": ids}
-            state["last"] = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "key": key, "messages": len(new), "result": result}
-            save_json(PATH, state)
+        mark = next_mark
         print(f"[digest] {key} {len(new)} 条：{json.dumps(result, ensure_ascii=False)}", flush=True)
         if len(new) < cfg["maxBatch"]:
             return "done", result  # caught up; a full batch means more are waiting (busy group), so go again
@@ -583,6 +651,7 @@ def notify(key: str, user_id: str = "", now: float | None = None) -> bool:
         p = state.setdefault("pending", {}).setdefault(key, {"count": 0, "first": now})
         p["count"] += 1
         p["last"] = now
+        p["ownerCount"] = p.get("ownerCount", int(bool(p.get("owner")))) + int(is_owner)
         p["owner"] = bool(p.get("owner")) or is_owner
         save_json(PATH, state)
     return True
@@ -623,7 +692,9 @@ def tick(now: float | None = None) -> dict:
             elif status == "done":
                 left = cur["count"] - p["count"]  # 整理期间又来的消息留到下一次
                 if left > 0:
-                    state["pending"][key] = {"count": left, "first": cur.get("last", now), "last": cur.get("last", now)}
+                    owners_left = cur.get("ownerCount", 0) - p.get("ownerCount", int(bool(p.get("owner"))))
+                    state["pending"][key] = {"count": left, "first": now, "last": cur.get("last", now),
+                                             "ownerCount": owners_left, "owner": owners_left > 0}
                 else:
                     del state["pending"][key]
             save_json(PATH, state)

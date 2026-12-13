@@ -167,6 +167,22 @@ test('群里放不下：中间叫她的那条也留着', () => fixture(async ({ 
   assert.equal(snap.readThroughSeq, 20);
 }));
 
+test('13 条直接呼叫：没放进去的要补读，不能按跳过的闲聊标读', () => fixture(async ({ h, append, st, get, key }) => {
+  for (let index = 0; index < 13; index++) append(`找你${index}`, 0, { atSelf: true });
+  const snap = h.buildWakeSnapshotV2(key);
+  assert.equal(snap.messages.length, 12);
+  assert.equal(snap.partial, true);
+  assert.equal(snap.readThroughSeq, 0);
+  await h.sendWakePromptV2(key, 'atMention');
+  assert.equal((await get('/api/socialV2/mark-read', { throughSeq: 13 })).status, 400);
+  await get('/api/socialV2/mark-read', {});
+  assert.equal(st.unread.length, 13);
+  assert.equal(h.buildWakeSnapshotV2(key).messages[0].seq, 1);
+  const missing = await get('/api/socialV2/unread?afterSeq=0&limit=1');
+  assert.equal(missing.data.readThroughSeq, 13);
+  assert.equal((await get('/api/socialV2/mark-read', { throughSeq: 13 })).status, 200);
+}));
+
 test('群里放得下就跟原来一样，没有 middleSkipped', () => fixture(async ({ h, append }) => {
   for (let i = 0; i < 5; i++) append(`话${i}`, 5 - i);
   const snap = h.buildWakeSnapshotV2('group:456');

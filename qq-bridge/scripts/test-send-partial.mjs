@@ -60,6 +60,10 @@ test('中间一条发失败：后面的不再发，错误里写清哪条已经�
   assert.match(r.data.error, /已经发出去 1 条：「真没想到诶」，别再发/);
   assert.match(r.data.error, /没发出去的 2 条：「那你那时候玩什么呀」「我猜是扫雷」/);
   assert.deepEqual(selfTexts(st), ['真没想到诶']);
+  assert.deepEqual(r.data.spoken, selfTexts(st));
+  assert.deepEqual(r.data.notSent, ['那你那时候玩什么呀', '我猜是扫雷']);
+  assert.equal(st.sendTimes.length, 1);
+  assert.ok(st.lastAiReplyAt);
 }));
 
 test('第一条就发失败：一条都不发，告诉她都没发出去', () => fixture(1, async ({ st, call, sends }) => {
@@ -68,6 +72,8 @@ test('第一条就发失败：一条都不发，告诉她都没发出去', () =>
   assert.equal(sends.length, 1);
   assert.match(r.data.error, /这 2 条都没发出去/);
   assert.deepEqual(selfTexts(st), []);
+  assert.deepEqual(r.data.spoken, []);
+  assert.equal(st.sendTimes.length, 0);
 }));
 
 test('都发成功照旧', () => fixture(0, async ({ st, call, sends }) => {

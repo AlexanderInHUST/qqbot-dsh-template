@@ -50,10 +50,10 @@ export function createFiles(app) {
       parseUrl: String(c.parseUrl || 'http://mcp-gw:8934').replace(/\/+$/, ''),
     };
   }
-  const extrasUrlV2 = (route) => String(cfg.socialV2?.longTermMemory?.url ?? 'http://extras:8940/recall').replace(/\/recall$/, route);
 
   // ── 盘上 ─────────────────────────────────────────────
   function chatDirV2(key) {
+    if (key === app.PLAY_KEY) return path.join(ROOT, 'play-main');
     const m = KEY_RE.exec(String(key));
     if (!m) throw new Error('这里放不了文件');
     return path.join(ROOT, `${m[1]}-${m[2]}`);
@@ -143,7 +143,7 @@ export function createFiles(app) {
   }
   async function rememberV2(key, meta, { touch = false, rewrite = false } = {}) {
     try {
-      const res = await fetch(extrasUrlV2('/memory/file'), {
+      const res = await fetch(app.extrasUrlV2('/memory/file'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ key, fid: meta.id, name: meta.name, text: rewrite || !meta.remembered ? memoryTextV2(meta) : '', touch }),
@@ -168,7 +168,7 @@ export function createFiles(app) {
   }
   async function forgetV2(key, id) {
     try {
-      await fetch(extrasUrlV2('/memory/file/forget'), {
+      await fetch(app.extrasUrlV2('/memory/file/forget'), {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ key, fid: id }), signal: AbortSignal.timeout(5000),
       });
@@ -401,6 +401,19 @@ export function createFiles(app) {
     if (SENSITIVE_RE.test(text)) return '内容里像有密码、令牌或电脑上的路径，不能写';
     return '';
   }
+  function workshopSourceV2(key, id, source) {
+    if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error('工坊版本号无效');
+    const dir = path.join(chatDirV2(key), '.workshop');
+    const file = path.join(dir, `${id}.js`);
+    if (source === null) return fs.rmSync(file, { force: true });
+    const limits = filesCfgV2();
+    if (!limits.enabled || typeof source !== 'string' || contentRefusal(source)
+      || source.length > Math.min(limits.maxMineChars, limits.maxWriteChars) || Buffer.byteLength(source) > 16384) throw new Error('程序不符合文件限制');
+    const full = roomFor(key, Buffer.byteLength(source));
+    if (full) throw new Error(full);
+    ensureDirV2(dir);
+    writeAtomicV2(file, source);
+  }
   async function writeV2(key, body) {
     const c = filesCfgV2();
     let name = cleanName(body.name);
@@ -437,7 +450,7 @@ export function createFiles(app) {
       hint: `${old ? '改好了' : '写好了'}。别人还看不到，要给人看就 qq_file_send。` };
   }
 
-  async function sendV2(key, body) {
+  async function sendV2(key, body, beforeSend) {
     const f = findFileV2(key, body.name);
     if (!f) return { ok: false, status: 404, error: '这里没有这个文件（只能发这个聊天里存着的）' };
     const sendCfg = cfg.socialV2?.send ?? {};
@@ -458,7 +471,14 @@ export function createFiles(app) {
     st.sendTimes.push(now);
     if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
     try {
-      await qqOut(key, { upload: { file: `base64://${buffer.toString('base64')}`, name: f.name, scanText } }, { origin: 'her', timeoutMs: 300000 });
+      const guard = app.captureSendGuard(key);
+      await app.enqueueSend(key, async (slot) => {
+        await slot();
+        guard();
+        beforeSend?.();
+        if (app.socialV2.paused || app.shouldBlockSilentReply(key) || !app.v2ToolEnabled('files')) throw new Error('文件发送已取消');
+        return qqOut(key, { upload: { file: `base64://${buffer.toString('base64')}`, name: f.name, scanText } }, { origin: 'her', timeoutMs: 300000 });
+      });
     } catch (error) {
       const idx = st.sendTimes.indexOf(now);
       if (idx >= 0) st.sendTimes.splice(idx, 1);
@@ -497,15 +517,15 @@ export function createFiles(app) {
   }
 
   const OPS = { save: saveV2, list: listV2, read: readV2, write: writeV2, send: sendV2, delete: deleteV2, page: pageV2 };
-  async function filesOpV2(op, key, body = {}) {
+  async function filesOpV2(op, key, body = {}, beforeSend) {
     if (!filesCfgV2().enabled) return { ok: false, status: 403, error: '放文件的地方没开' };
     if (!OPS[op]) return { ok: false, status: 404, error: '没有这个操作' };
     if (!KEY_RE.test(String(key))) return { ok: false, status: 400, error: '这里放不了文件' };
-    return OPS[op](key, body);
+    return OPS[op](key, body, beforeSend);
   }
 
   return {
-    exports: { filesOpV2, filesCfgV2 },
+    exports: { filesOpV2, filesCfgV2, workshopSourceV2 },
     link() {
       ({ MAX_MEDIA_BYTES, afterSentV2, getSocialV2State, mimeFromBuffer, modelImageV2, saveSocialV2State, selfSenderFieldsV2, whenV2 } = app);
     },

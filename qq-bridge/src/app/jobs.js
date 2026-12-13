@@ -7,6 +7,7 @@
 //     发出去以后 markNotesShownV2 删掉。
 // 校验（能不能画、内容、限额）还在各自的模块里，这里只管排队和投递。日志用各自的标签（[画画]、[做视频]、[捎话]）。
 import { localDay } from '../proactive-schedule.js';
+import { jobTool } from '../capabilities/registry.js';
 
 const JOB_NOTES_MAX = 60;
 
@@ -98,7 +99,8 @@ export function createJobs(app) {
     const k = kinds.get(kind);
     if (!k) return 0;
     const day = localDay(now);
-    return jobLog(k.spec).filter((x) => x.ok !== false && localDay(Number(x.at)) === day).length;
+    return jobLog(k.spec).filter((entry) => (entry.ok !== false || entry.status === 'unknown' || entry.model)
+      && localDay(Number(entry.at)) === day).length;
   }
 
   // 记一条、排上队，返回 { entry, ahead }（ahead：前面还有几个）
@@ -142,23 +144,46 @@ export function createJobs(app) {
     saveSocialV2State();
   }
 
+  function logJobOutcome(kind, entry, status) {
+    const tool = jobTool(kind);
+    if (!tool) return;
+    app.appendToolLog({ type: 'operation', time: new Date().toISOString(), key: entry.from,
+      tool: tool.name, operationId: entry.id, status, elapsedMs: Math.max(0, entry.doneAt - entry.at) });
+  }
+
   async function runJobV2(kind, entry) {
     const k = kinds.get(kind);
     const { spec } = k;
     const { key, from } = entry;
     const byPlay = from === PLAY_KEY;
+    const tool = jobTool(kind);
+    let status = 'failed';
+    const permitted = () => {
+      if (socialV2.paused || !isSessionAllowed(key) || shouldBlockSilentReply(key)
+        || (tool && (!app.v2ToolEnabled(tool.flag) || !isSessionAllowed(from)))) {
+        if (status !== 'delivered') status = 'cancelled';
+        throw new Error(entry.model ? spec.blockedError : '开工前权限已变化，已取消');
+      }
+    };
     try {
       const cast = k.casts.has(entry.id) ? await k.casts.get(entry.id) : { text: '', names: [] };
       k.casts.delete(entry.id);
       if (cast.names?.length) entry.cast = cast.names;
+      permitted();
       const product = await spec.produce(entry, cast.text || '');
       entry.model = product.model;
-      if (socialV2.paused || !isSessionAllowed(key) || shouldBlockSilentReply(key)) throw new Error(spec.blockedError);
+      permitted();
       let sent = null;
       for (const [i, part] of product.parts.entries()) {
         try {
-          const r = await sendSegmentsV2(key, part.segments, part.opts);
-          if (i === 0) sent = r;
+          if (i > 0 && tool && !app.v2ToolEnabled(tool.flag)) break;
+          if (i === 0) status = 'unknown';
+          const r = await sendSegmentsV2(key, part.segments, { ...part.opts, beforeSend: permitted });
+          if (i === 0) {
+            sent = r;
+            if (sent?.messageId) status = 'delivered';
+            else if (tool) throw new Error('缺少发送回执');
+          }
         } catch (error) {
           if (i === 0) throw new Error(`${spec.sendFailedPrefix}（${error?.message ?? error}）`);
           log(`${spec.tag} 第 ${i + 1} 条没发出去：${error?.message ?? error}`);
@@ -174,7 +199,7 @@ export function createJobs(app) {
         st.lastAiReplyAt = now;
         st.wakeConfig.noActionCount = 0;
       }
-      Object.assign(entry, { ok: true, doneAt: now, ...(file ? { file } : {}), ...(product.record || {}), ...(sent?.messageId ? { messageId: String(sent.messageId) } : {}) });
+      Object.assign(entry, { ok: true, status, doneAt: now, ...(file ? { file } : {}), ...(product.record || {}), ...(sent?.messageId ? { messageId: String(sent.messageId) } : {}) });
       saveSocialV2State();
       void reportArtworkV2(kind, entry);
       afterSentV2(key);
@@ -183,13 +208,15 @@ export function createJobs(app) {
       log(`${spec.tag} 发到 ${key} 了（${entry.model}${spec.logFile && file ? `，存成 ${file}` : ''}）`);
       appendActivity(`${key} ${spec.tag} ${spec.verb}好发出去了：${spec.label(entry)}`);
     } catch (error) {
-      Object.assign(entry, { ok: false, doneAt: Date.now(), error: String(error?.message ?? error).slice(0, 200), ...(error?.refused ? { refused: true } : {}) });
+      if (error?.resultUnknown) status = 'unknown';
+      Object.assign(entry, { ok: status === 'delivered', status, doneAt: Date.now(), error: String(error?.message ?? error).slice(0, 200), ...(error?.refused ? { refused: true } : {}) });
       saveSocialV2State();
       log(`${spec.tag} 没${spec.verb}成（${key}）：${entry.error}`);
       appendActivity(`${key} ${spec.tag} 没${spec.verb}成：${spec.label(entry)}`);
     } finally {
       k.pending.delete(entry.id);
       k.casts.delete(entry.id);
+      logJobOutcome(kind, entry, status);
     }
     await notifyJobV2(kind, entry);
   }
@@ -216,11 +243,19 @@ export function createJobs(app) {
   }
 
   // 告诉发起的窗口：正聊着插一句，不在就留话；没做成又不在聊，按 spec 叫她一次（做好了的已经发出去了，大家会接着说，不专门叫）
+  function jobNotice(spec, entry, viewer) {
+    if (entry.status === 'unknown') return `${spec.section}任务 ${entry.id} 的结果尚未确认。先核对，不要重新下单，也别说已经送达或确定失败`;
+    if (entry.status === 'cancelled' && !entry.model && entry.startedAt) return `${spec.section}任务 ${entry.id} 已取消，尚未开始生成`;
+    return spec.resultText(entry, viewer);
+  }
+
   async function notifyJobV2(kind, entry) {
     const { spec } = kinds.get(kind);
     const to = entry.from;
     const st = getSocialV2State(to);
-    const text = `【${spec.steerTitle(entry.ok)}】${to}（令牌 ${st.agentToken}）${spec.resultText(entry, to)}。${spec.steerTail(entry, to)}`;
+    const stopped = ['unknown', 'cancelled'].includes(entry.status);
+    const title = stopped ? spec.section : spec.steerTitle(entry.ok);
+    const text = `【${title}】${to}（令牌 ${st.agentToken}）${jobNotice(spec, entry, to)}。${stopped ? '' : spec.steerTail(entry, to)}`;
     if (await tellWindowV2(to, text, spec.tag)) {
       log(`${spec.tag} 告诉 ${to} 了（插话）`);
       return 'steered';
@@ -241,10 +276,10 @@ export function createJobs(app) {
     const notes = notesOfV2(key, kind, now);
     noteNotesShownV2(key, kind, notes.map((n) => n.id));
     const byId = new Map(jobLog(spec).map((x) => [x.id, x]));
-    const lines = notes.map((n) => byId.get(n.id)).filter(Boolean).map((e) => `- ${spec.resultText(e, key)}`);
+    const lines = notes.map((n) => byId.get(n.id)).filter(Boolean).map((e) => `- ${jobNotice(spec, e, key)}`);
     for (const e of k.pending.values()) if (e.from === key) lines.push(`- ${spec.pendingText(e, key)}`);
     if (!lines.length) return '';
-    const failed = notes.some((n) => byId.get(n.id)?.ok === false);
+    const failed = notes.some((n) => byId.get(n.id)?.ok === false && byId.get(n.id).status !== 'unknown');
     return `【${spec.section}】\n${lines.join('\n')}\n${failed ? `${spec.failedFooter}\n` : ''}\n`;
   }
   function jobsPromptLineV2(key, now = Date.now()) {
@@ -274,7 +309,8 @@ export function createJobs(app) {
         let n = 0;
         for (const e of jobLog(spec)) {
           if (e.ok !== null && e.ok !== undefined) continue;
-          Object.assign(e, { ok: false, doneAt: now, error: spec.restartError });
+          Object.assign(e, { ok: false, status: e.startedAt || e.taskId ? 'unknown' : 'cancelled', doneAt: now, error: spec.restartError });
+          logJobOutcome(kind, e, e.status);
           if (now - Number(e.at) < keepOf(kind)) leaveNoteV2(kind, e.from, { id: e.id }, now);
           n++;
         }

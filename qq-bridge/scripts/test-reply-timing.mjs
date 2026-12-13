@@ -108,6 +108,19 @@ await test('messageShape / adaptiveQuietMs：碎片、话说一半、只 @、只
   assert.equal(messageShape({ plain: '[表情包]', media: [{ kind: 'sticker' }] }).photoOnly, false);
 });
 
+await test('提前思考只覆盖长节奏的对话，不改变安静窗口或提前处理半句话', () => {
+  const timing = (plain, overrides = {}, toHer = true, media = []) => adaptiveQuietMs({
+    msg: { plain, media }, rhythmMs: 8000, toHer,
+  }, replyTimingCfg({ enabled: true, ...overrides }));
+  const ordinary = timing('这朵云好像一条鱼');
+  assert.equal(ordinary.ms, 8000);
+  assert.equal(ordinary.thinkMs, 4000);
+  for (const result of [timing('然后'), timing('这个'), timing('在吗？'), timing('@鱼妹'),
+    timing('[图片]', {}, true, [{ kind: 'image' }]), timing('这朵云好像一条鱼', {}, false),
+    timing('这朵云好像一条鱼', { holdBeforeSend: false }), timing('这朵云好像一条鱼', { thinkAfterMs: 0 }),
+    timing('这朵云好像一条鱼', { maxHoldsPerTurn: 0 })]) assert.equal(result.thinkMs, result.ms);
+});
+
 await test('typingRhythmMs：同一人相邻两条的间隔中位数（× rhythmFactor），夹在 3~8 秒；中间有别人插话、隔太久的不算；样本不够返回 0', () => {
   const c = replyTimingCfg({ enabled: true });
   const m = (userId, time, isSelf = false) => ({ userId, time, isSelf });
@@ -196,6 +209,95 @@ await test('合并唤醒：群里只等叫她的人说完，旁人接着聊不�
   h.scheduleWakeV2('group:456', 'nameMention');
   const t2 = await fired(g);
   assert.ok(t2 >= 900, `话说一半只等了 ${t2}ms`);
+}));
+
+await test('长节奏提前投递一次，先想好也要等到开口时间；中途补话退回模型', () => fixture(async ({ h, conv, say, call, fired }) => {
+  for (const id of ['123', '124']) {
+    const key = `private:${id}`;
+    const state = conv(key);
+    for (let index = 0; index < 5; index++) say(key, id, '这朵云好像一条鱼');
+    const start = Date.now();
+    state.recentMessages.forEach((row, index) => { row.time = start - (4 - index) * 1300; });
+    state.lastIncomingAt = start;
+    h.scheduleWakeV2(key, 'private');
+    await fired(state);
+    for (let attempt = 0; attempt < 40 && h.readThroughSeqV2(state) < 5; attempt++) await sleep(10);
+    assert.equal(h.readThroughSeqV2(state), 5);
+    assert.ok(state.replyNotBefore - Date.now() > 250, '想的时间应和安静窗口重叠');
+    const pending = call('/api/socialV2/send-message', key, state.agentToken, { messages: ['会游泳吗'] });
+    await sleep(100);
+    assert.equal(state.recentMessages.filter((row) => row.isSelf).length, 0);
+    if (id === '124') say(key, id, '等等，是条鲸鱼。');
+    const result = await pending;
+    assert.ok(Date.now() >= start + 1290);
+    assert.equal(result.data.sent, id === '123' ? 1 : 0);
+    if (id === '124') {
+      assert.equal(result.data.held, true);
+      assert.equal(result.data.newMessages[0].plain, '等等，是条鲸鱼。');
+      assert.equal(state.sendTimes.length, 0);
+    }
+  }
+  assert.equal(h.calls.prompts.length, 2);
+}, { rt: { thinkAfterMs: 350 } }));
+
+await test('提前思考时的非文字操作：补话先看未读，会话变化不再执行', () => fixture(async ({ conv, say, seen, call }) => {
+  const key = 'private:123';
+  const state = conv(key);
+  say(key, 123, '给我拍一下');
+  seen(state);
+  state.wakeConfig.lastWakeAt = Date.now();
+  state.replyNotBefore = Date.now() + 300;
+  const pending = call('/api/socialV2/send-poke', key, state.agentToken, {});
+  await sleep(80);
+  say(key, 123, '算了');
+  const result = await pending;
+  assert.equal(result.status, 409);
+  assert.equal(result.data.held, true);
+  seen(state);
+  state.replyNotBefore = Date.now() + 300;
+  const other = call('/api/socialV2/send-poke', key, state.agentToken, {});
+  await sleep(100);
+  state.wakeConfig.lastWakeAt = Date.now();
+  assert.equal((await other).status, 409);
+  assert.equal(state.sendTimes.length, 0);
+}));
+
+await test('非文字也在出队时复核，补话不发、归还额度', () => fixture(async ({ h, conv, say, seen, call }) => {
+  const key = 'private:123';
+  const state = conv(key);
+  say(key, 123, '拍一下我');
+  seen(state);
+  const gate = Promise.withResolvers();
+  void h.enqueueSend(key, () => gate.promise);
+  const pending = call('/api/socialV2/send-poke', key, state.agentToken, {});
+  try {
+    for (let tries = 0; tries < 50 && !state.sendTimes.length; tries++) await sleep(10);
+    assert.equal(state.sendTimes.length, 1);
+    say(key, 123, '先等等');
+  } finally { gate.resolve(); }
+  const result = await pending;
+  assert.equal(result.status, 409);
+  assert.equal(result.data.held, true);
+  assert.equal(state.sendTimes.length, 0);
+}));
+
+await test('已经进队列后补话，直接表达也不发过时的第一条，发送额度归还', () => fixture(async ({ h, conv, say, seen }) => {
+  const key = 'private:123';
+  const state = conv(key);
+  say(key, 123, '看看月亮');
+  seen(state);
+  const gate = Promise.withResolvers();
+  void h.enqueueSend(key, () => gate.promise);
+  const pending = h.deliverTextV2({ key, body: { messages: ['看到了'] }, flag: 'sendMessage', byPlay: false, authorized: () => true });
+  await sleep(40);
+  assert.equal(state.sendTimes.length, 1);
+  say(key, 123, '是昨天的照片。');
+  gate.resolve();
+  const result = await pending;
+  assert.equal(result.data.held, true);
+  assert.equal(result.data.newMessages[0].plain, '是昨天的照片。');
+  assert.equal(state.sendTimes.length, 0);
+  assert.equal(h.calls.http.filter((row) => row.url.endsWith('send_private_msg')).length, 0);
 }));
 
 await test('合并唤醒：没开 replyTiming 照旧按 batchWindowMs', () => fixture(async ({ h, conv, say, fired }) => {

@@ -989,11 +989,3 @@ export function createTurnCollector() {
     }
   };
 }
-
-/** 从 assistant 消息的 ContentBlock[] 中提取纯文本。 */
-export function blocksToText(content) {
-  return (content ?? [])
-    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('');
-}

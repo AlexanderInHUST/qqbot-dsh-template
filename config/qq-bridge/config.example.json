@@ -75,11 +75,23 @@
     "autoResearch": true
   },
   "socialV2": {
+    "memoryPrivacy": { "enabled": true },
+    "speech": {
+      "mode": "off",
+      "targets": [],
+      "endpoint": "",
+      "model": "",
+      "timeoutMs": 2500,
+      "keepSamples": false,
+      "strategy": "polish"
+    },
     "enabled": true,
     "autoReplyCheckMs": 30000,
     "agentPreset": "qq-chat-v2",
     "provideRecommendations": true,
+    "workshop": { "publicRead": true, "reflection": true },
     "tools": {
+      "skills": false,
       "getPrompt": true,
       "getUnread": true,
       "getRecent": true,
@@ -286,6 +298,7 @@
           "_说明": "晚上最爱玩"
         }
       ],
+      "voluntaryRest": false,
       "sessionMinutes": [
         15,
         30

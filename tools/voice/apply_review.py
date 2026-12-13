@@ -56,19 +56,21 @@ if DRY:
     sys.exit(0)
 
 CODE = r'''
-import json, os, shutil, sys, time
+import json, sys, time
 sys.path.insert(0, "/opt/extras")
 import milestones
-from store import save_json, state_path
+from store import LOCK, load_json, save_json, state_path
 p = json.loads(PAYLOAD)
 stamp = time.strftime("%Y%m%d")
-if os.path.exists(milestones.PATH):
-    shutil.copy2(milestones.PATH, f"{milestones.PATH}.bak-{stamp}-补挑")
 vp = state_path("voice-samples.json")
-if os.path.exists(vp):
-    shutil.copy2(vp, f"{vp}.bak-{stamp}")
-save_json(vp, p["voice"])
-r = milestones.import_ticked(p["items"], p["days"])
+with LOCK:
+    if not LOCK.enabled:
+        for path in (vp, milestones.PATH):
+            previous = load_json(path, None)
+            if previous is not None:
+                save_json(f"{path}.bak-{stamp}-补挑", previous)
+    save_json(vp, p["voice"])
+    r = milestones.import_ticked(p["items"], p["days"])
 print(json.dumps(r, ensure_ascii=False))
 '''
 payload = json.dumps({'voice': voice_doc, 'items': items, 'days': days}, ensure_ascii=False)

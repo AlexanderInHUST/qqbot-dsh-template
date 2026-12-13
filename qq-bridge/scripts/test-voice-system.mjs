@@ -2,6 +2,9 @@
 // 端点、开关、文档一次列全并逐项验证存在性与一致性。
 // 这是"完整检查"的机器可读版本，避免只靠人工翻文件漏项。
 import fs from 'node:fs';
+import { disabledReason } from '../src/capabilities/policy.js';
+import { lookupTool, toolPanel } from '../src/capabilities/registry.js';
+import { enabledToolNames } from '../src/http/admin/tools.js';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 // 独立发语音工具在仓库上一级（不在本仓库里）：位置解析与"不在时怎么跳过"走共享口径。
@@ -140,11 +143,11 @@ console.log('## qq-bridge 语音系统：MCP 工具与开关映射');
   const mcp = read('src/mcp-snowluma-safe.js');
   ok(mcp.includes("'qq_send_voice'"), '注册 qq_send_voice');
   ok(mcp.includes("'qq_list_voices'"), '注册 qq_list_voices');
-  ok(/qq_send_voice: 'sendVoice'/.test(mcp) && /qq_list_voices: 'sendVoice'/.test(mcp), '两个工具都受 sendVoice 开关控制');
-  ok(/voice\?\.enabled !== false/.test(mcp), '注册期也检查 voice.enabled（关闭时不注册，省 token）');
-  const bridge = readBridgeSource(ROOT);
-  ok(/sendVoice: 'qq_send_voice \/ qq_list_voices'/.test(bridge), 'qq_get_prompt 的 toolMap 含语音工具');
-  ok(/const toolFlags = \[[^\]]*'sendVoice'/.test(bridge), 'config API 的 toolFlags 含 sendVoice');
+  ok(['qq_send_voice','qq_list_voices'].every(name => lookupTool(name).flag === 'sendVoice'), '两个工具都受 sendVoice 开关控制');
+  const voiceCfg = { socialV2: { tools: { sendVoice: true }, voice: { enabled: false } } };
+  ok(disabledReason('sendVoice', voiceCfg) && mcp.includes('disabledReason(flag, cfg)'), '注册期也检查 voice.enabled');
+  voiceCfg.socialV2.voice.enabled = true;
+  ok(enabledToolNames(voiceCfg).includes('qq_send_voice / qq_list_voices'), 'qq_get_prompt 含语音工具');
   const ex = JSON.parse(read('config.example.json'));
   // 这一段查的是**「出厂默认就该是关的」**这类契约 —— 权威声明是随仓库发布的
   // config.example.json。**刻意不查用户的 config.json**（早期版本查的是它，两个毛病）：
@@ -167,7 +170,7 @@ console.log('## qq-bridge 语音系统：MCP 工具与开关映射');
 console.log('## qq-bridge 语音系统：控制台与 preset');
 {
   const html = read('public/console.html');
-  ok(html.includes('data-v2-tool="sendVoice"'), '控制台有 sendVoice 工具开关');
+  ok(html.includes('renderToolPanel') && toolPanel({}).some(row => row.flag === 'sendVoice'), '控制台有 sendVoice 工具开关');
   ok(html.includes('id="voiceList"') && html.includes('id="voiceSendBtn"'), '控制台有语音库调试面板');
   ok(/api\/voice\/list/.test(html) && /api\/voice\/send/.test(html), '面板调用操作者端点');
   const preset = read(path.join('dsh', 'agent-presets', 'qq-chat-v2', 'agent.cordis.yml'));

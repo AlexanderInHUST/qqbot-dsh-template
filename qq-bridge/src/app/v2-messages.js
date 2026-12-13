@@ -15,8 +15,21 @@ export function createV2Messages(app) {
   let extrasPostV2, getSocialV2State, whenV2, initiateCfgV2, mentionsSelfNameV2, noteReminderWaitV2,
     ownStickerTextV2, queueSelfCheckV2, saveSocialV2State, seenForwardIds, socialV2, v2ToolEnabled;
 
-  // ── 二代仿真模式（reserved2）唤醒调度 ──────────────────────────────────
-  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = []) {
+  function directCallV2(msg) {
+    return msg.quoteTargetIsSelf || msg.atSelf || msg.talkBack || msg.addressed || mentionsSelfNameV2(msg.plain || msg.text);
+  }
+
+  function trimUnreadV2(st, limit) {
+    const excess = st.unread.length - limit;
+    if (excess <= 0) return;
+    const firstCall = st.unread.findIndex(directCallV2);
+    const keepFrom = firstCall < 0 ? excess : Math.min(firstCall, excess);
+    const hardLimit = Math.max(limit, 200);
+    if (st.unread.length - keepFrom > hardLimit) log('[未读] 直接呼叫积压超过缓冲上限');
+    st.unread.splice(0, Math.max(keepFrom, st.unread.length - hardLimit));
+  }
+
+  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], atSelf = false) {
     const st = getSocialV2State(key);
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
     const unreadLimit = Number(cfg.socialV2?.context?.unreadLimit) || 30;
@@ -66,6 +79,7 @@ export function createV2Messages(app) {
       plain: truncateText(String(plainContent ?? textContent), 200),
       tail: truncateTextTail(String(plainContent ?? textContent), 200),
       quoteTargetIsSelf: !!quoteTargetIsSelf,
+      ...(atSelf ? { atSelf: true } : {}),
       isOwner: !!isOwner,
       ownerLabel: isOwner ? ownerLabelFor(cfg, userId, key) : '',
       isSelf: false,
@@ -80,7 +94,7 @@ export function createV2Messages(app) {
     st.recentMessages.push(msg);
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
     st.unread.push(msg);
-    if (st.unread.length > unreadLimit) st.unread.splice(0, st.unread.length - unreadLimit);
+    trimUnreadV2(st, unreadLimit);
     const lowerPlain = String(plainContent ?? textContent ?? '');
     for (const t of st.activeTopics || []) {
       if (!t || typeof t !== 'object') continue;
@@ -90,7 +104,7 @@ export function createV2Messages(app) {
     }
     // qqbot_agent：她主动找过这里，有人接话了
     const ic = initiateCfgV2();
-    if (ic.enabled) {
+    if (ic.enabled && (key.startsWith('private:') || atSelf || quoteTargetIsSelf || mentionsSelfNameV2(msg.plain))) {
       const answered = markInitiateAnswered(socialV2.life.initiates, key, Date.now(), ic);
       if (answered) log(`[主动找人] ${key}：有人回了（${answered.thought}）`);
     }
@@ -134,7 +148,7 @@ export function createV2Messages(app) {
     st.recentMessages.push(msg);
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
     st.unread.push(msg);
-    if (st.unread.length > unreadLimit) st.unread.splice(0, st.unread.length - unreadLimit);
+    trimUnreadV2(st, unreadLimit);
     saveSocialV2State();
     return msg;
   }
@@ -370,6 +384,7 @@ export function createV2Messages(app) {
       st.unread = st.unread.filter((m) => !Number.isSafeInteger(m.seq) || m.seq > throughSeq);
       st.lastReadThroughSeq = Math.max(st.lastReadThroughSeq || 0, throughSeq);
     }
+    if (st.deferredWake?.seq <= st.lastReadThroughSeq) st.deferredWake = null;
     noteModelMessagesV2(st, []);
     return before - st.unread.length;
   }
@@ -387,7 +402,7 @@ export function createV2Messages(app) {
     const out = [];
     for (const m of st.unread) {
       if (!Number.isSafeInteger(m?.seq) || m.seq <= 0 || !(Number(m.time) > 0) || Number(m.time) >= cutoff) break;
-      if (m.quoteTargetIsSelf || m.atSelf || m.talkBack || mentionsSelfNameV2(m.plain || m.text)) break;
+      if (directCallV2(m)) break;
       out.push(m);
     }
     return out;
@@ -445,16 +460,16 @@ export function createV2Messages(app) {
       // 以前从最早的给 12 条，2026-10-27 11:32 大群有人“@鱼妹 在不在”，未读 30 条，跳过旧的 14 条后剩 16 条，
       // 快照给了 11:07~11:17 的 12 条，叫她来的那条 @ 在后面 4 条里没放进来；提示让她接着读，她当成是更早的，
       // 看着没人找她就走了，那人又问“人呢”。context.keepNewestInGroups:false 回到从早的给。
-      const callsHer = (m) => m.quoteTargetIsSelf || m.atSelf || m.talkBack || mentionsSelfNameV2(m.plain || m.text);
       const picked = new Set();
-      const want = [...fresh.filter(callsHer).reverse(), ...[...fresh].reverse()];
+      const calls = fresh.filter(directCallV2).reverse();
+      const want = [...calls.filter((msg) => !st.modelSeenSeqs?.has(msg.seq)), ...calls, ...[...fresh].reverse()];
       for (const msg of want) {
         if (picked.size >= maxUnread) break;
         if (picked.has(msg) || !tryAdd('messages', msg)) continue;
         picked.add(msg);
       }
       packet.messages.sort((a, b) => a.seq - b.seq);
-      middleHidden = fresh.filter((m) => !picked.has(m));
+      middleHidden = fresh.filter((m) => !picked.has(m) && !directCallV2(m));
       if (middleHidden.length) {
         packet.middleSkipped = { count: middleHidden.length, from: whenV2(middleHidden[0].time), to: whenV2(middleHidden.at(-1).time) };
         packet.readThroughSeq = readThroughSeqV2(st, [...staleHidden, ...middleHidden, ...packet.messages, ...packet.recent]);
@@ -508,6 +523,7 @@ export function createV2Messages(app) {
       appendSocialV2Poke,
       appendToolLog,
       buildWakeSnapshotV2,
+      directCallV2,
       markPlaySentShownV2,
       noteModelMessagesV2,
       playSentViewV2,

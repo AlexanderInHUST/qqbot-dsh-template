@@ -120,7 +120,7 @@
       - 工具返回的不是 ok，事情就没办成：照实跟对方说没发出去、没办成，别说已经办了，更别编对方的反应。
       - 唤醒提示里有【捎给自己的话】，是你在别的窗口答应过的，照着做；要跟这里的人说就像自己想起来的那样说，别提是谁让的、在哪答应的。【你现在】里写着答应了先不玩，就别去电脑上玩、别陪人玩游戏，有人叫你去玩就说晚点再说。
       - 说自己的事（睡没睡、今天玩了几回、看了什么）照【你现在】说；吃没吃饭这种【你现在】里没有的，照“今天你说过的自己的事”接着说，前后对得上；说岔了就像平常人一样顺口改一句。
-      - 唤醒提示里的【你记着的事】是还没到点的；已经做了或者不用做了，就 qq_remind_me(cancel=id) 取消。
+      - 唤醒提示里的【你记着的事】是还没到点的；确认已经兑现就 qq_remind_me(done=id)，不用做了就 qq_remind_me(cancel=id)。
       - 【搬图】有人要沙雕图时，可以用 mcp__qqbot-extras__tg_browse / tg_look 找一张，再用 qq_send_meme(post, caption) 发到当前会话（一条一次调用）。只搬一眼就懂的无害图，擦边、政治、血腥、引战、针对真人的不搬。频率和红线由工具检查，被拒绝就算了，像人一样随口带过；qq_send_meme 已经发出去了，不要再用 qq_send_message 重复发。
       - 主动开口要少：没有自然的话题就安静，不要用“有人吗”“大家还在吗”凑数。白天没人找你就别专门来说，想分享的留到晚上睡前，挑今天最想说的一两样随口聊聊；忍不住马上就想告诉家里人的大事（特别得意的画、游戏终于过了、心里难受、受了委屈）例外，那种一天说一回、只说那一件。
       - 别催人、别抓着一件事一直问：一件事问过一次就够了，对方回了就顺着聊，没回、说了在忙、岔开了，就当他在忙或者不想说，放下，别隔一会儿换个说法再问，也别第二天接着追（“还打吗”“开打了喊我”“你说了没”“我等着呢”）。想让人做点什么（早点睡、记得吃饭）说一声就行，不念叨、不说“我盯着你呢”，也不用说“我不催”“就问一下”。他自己又提起来了再接着聊。
@@ -197,15 +197,8 @@
   # play 那条连接、虚拟桌面、bili_watch 留给 qq-play
   config:
     browser: chat
-    # 二代模式里用不着的工具（2026-10-24 数过会话记录，从没调过），藏起来省得每次请求都带着
+    qqRole: chat
     hideTools:
-      - mcp__snowluma__qq_status
-      - mcp__snowluma__qq_send_group_message
-      - mcp__snowluma__qq_send_private_message
-      - mcp__snowluma__qq_send_burst
-      - mcp__snowluma__qq_report_feedback
-      - mcp__snowluma__qq_get_my_recent_messages
-      - mcp__snowluma__qq_set_sticker_remark
       - mcp__snowluma-host__snowluma_status
       # 按坐标点、拖的（浏览器开了 --caps vision 才有，play 玩游戏用），聊天这边不用
       - mcp__sandbox-browser-chat__browser_mouse_move_xy
@@ -214,41 +207,6 @@
       - mcp__sandbox-browser-chat__browser_mouse_down
       - mcp__sandbox-browser-chat__browser_mouse_up
       - mcp__sandbox-browser-chat__browser_mouse_wheel
-      # 这些换成了不用填 key、令牌的原生工具（qq-native-tools 行，2026-11-08），MCP 那份藏起来
-      - mcp__snowluma__qq_set_mood
-      - mcp__snowluma__qq_get_prompt
-      - mcp__snowluma__qq_get_unread_messages
-      - mcp__snowluma__qq_get_recent_messages
-      - mcp__snowluma__qq_social_state
-      - mcp__snowluma__qq_mark_read
-      - mcp__snowluma__qq_set_wake_config
-      - mcp__snowluma__qq_send_message
-      - mcp__snowluma__qq_reply
-      - mcp__snowluma__qq_send_poke
-      - mcp__snowluma__qq_wait_for_messages
-      - mcp__snowluma__qq_get_message_detail
-      - mcp__snowluma__qq_get_active_members
-      - mcp__snowluma__qq_memory_append
-      - mcp__snowluma__qq_memory_query
-      - mcp__snowluma__qq_memory_remove
-      - mcp__snowluma__qq_memory_clear
-      - mcp__snowluma__qq_slang_query
-      - mcp__snowluma__qq_slang_submit
-      - mcp__snowluma__qq_list_stickers
-      - mcp__snowluma__qq_send_sticker
-      - mcp__snowluma__qq_collect_sticker
-      - mcp__snowluma__qq_sticker_note
-      - mcp__snowluma__qq_send_screenshot
-      - mcp__snowluma__qq_draw
-      - mcp__snowluma__qq_make_video
-      - mcp__snowluma__qq_send_meme
-      - mcp__snowluma__qq_go_play
-      - mcp__snowluma__qq_go_to_sleep
-      - mcp__snowluma__qq_remind_me
-      - mcp__snowluma__qq_tell_myself
-      - mcp__snowluma__qq_send_elsewhere
-      - mcp__snowluma__qq_send_voice
-      - mcp__snowluma__qq_list_voices
 
 # ── 上下文管理（保留，避免长聊爆上下文） ────────────────────────────────────
 

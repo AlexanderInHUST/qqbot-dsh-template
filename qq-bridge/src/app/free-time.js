@@ -36,6 +36,7 @@ export function createFreeTime(app) {
     return Math.max(1, Number(cfg.socialV2?.proactive?.maxSessionMinutes) || 180) * 60000;
   }
   function freeTimeMinUntilV2(now) {
+    if (cfg.socialV2?.proactive?.voluntaryRest === true) return 0;
     const minutes = minutesRangeV2(cfg.socialV2?.proactive?.sessionMinutes, [40, 90]);
     return now + Math.min(minutes * 60000, freeTimeMaxMsV2());
   }
@@ -92,6 +93,8 @@ export function createFreeTime(app) {
     log(`[freeTime] ${key} 这次的念头：${ideas.map((x) => x.name).join(' / ') || '（无）'}`);
     // 有人托她去办的事（goPlay）办完就行，不劝她多玩；托的时候说好了要多玩一会儿（minutes）的，按说好的时间劝
     const ft = { startedAt: now, reason, minUntil: reason === 'proactiveCheck' ? freeTimeMinUntilV2(now) : 0, seen: 0, items: [], seenUrls: [], nudges: 0, ideas: ideas.map((x) => x.id), kinds: entry.kinds, currentPage: '', plays: {} };
+    ft.activityNames = ideas.map((idea) => idea.name);
+    if (reason === 'proactiveCheck') app.noteWorkshopUse(key, 'free_time', false);
     if (reason === 'goPlay') {
       const play = socialV2.conversations.get(PLAY_KEY);
       for (const r of pendingPlayRequestsV2(play, now)) if (r.minutes) extendFreeTimeV2(ft, r, now);

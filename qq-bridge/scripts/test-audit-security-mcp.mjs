@@ -1,10 +1,15 @@
 // Exercise MCP callbacks with a fake transport: no network, config or stdio server.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { lookupTool } from '../src/capabilities/registry.js';
+import { disabledReason } from '../src/capabilities/policy.js';
+import { capabilitiesFor, parametersOf } from '../src/qq-capabilities.js';
 import path from 'node:path';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { z } from 'zod';
+import { intentEnabled, speechPlanDescription } from '../src/speech-contract.js';
+import { deliveryError } from '../src/qq-model-view.js';
 
 function loadWebTools({ safeFetch, webSearch }) {
   const tools = new Map();
@@ -111,6 +116,8 @@ function loadSnowlumaTools(fetchImpl, fixtureConfig = null, httpImpl = null) {
     Buffer,
     path,
     fs: fixtureFs,
+    lookupTool, disabledReason, capabilitiesFor, parametersOf,
+    intentEnabled, speechPlanDescription, deliveryError,
     SENSITIVE_RE: { test: () => false },
     serializeModelData: (value) => JSON.stringify(value),
   });

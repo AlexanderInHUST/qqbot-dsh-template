@@ -51,14 +51,16 @@ export function ownerTitleHere(cfg, key, ownerId) {
 // 在 viewer 这里看 other 那边的事：'full' 给原文，'count' 只给条数。
 // 家里以外的群看哪儿都只给条数；summaryOnlyKeys（crossSession 配置，默认大群）里的会话看私聊只给条数。
 export function crossSessionView(cfg, viewer, other, summaryOnlyKeys = []) {
-  if (!other || other === viewer || other === PLAY_PLACE_KEY) return 'full';
+  if (!other || other === viewer) return 'full';
+  if (cfg?.socialV2?.memoryPrivacy?.enabled === true) return 'count';
+  if (other === PLAY_PLACE_KEY) return 'full';
   if (isOutsideGroup(cfg, viewer)) return 'count';
   return crossSessionSummaryOnly(cfg, viewer, summaryOnlyKeys) && String(other).startsWith('private:') ? 'count' : 'full';
 }
 
 // 这个会话看私聊只给条数（summaryOnlyKeys 里的，加上所有家里以外的群）
 export function crossSessionSummaryOnly(cfg, viewer, summaryOnlyKeys = []) {
-  return summaryOnlyKeys.includes(viewer) || isOutsideGroup(cfg, viewer);
+  return cfg?.socialV2?.memoryPrivacy?.enabled === true || summaryOnlyKeys.includes(viewer) || isOutsideGroup(cfg, viewer);
 }
 
 // 她不主动找的聊天（socialV2.noReachOut）

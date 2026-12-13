@@ -10,24 +10,35 @@ if ! docker info >/dev/null 2>&1 && [ -z "${TEST_ALL_SG:-}" ]; then
   exec sg docker -c "TEST_ALL_SG=1 $(printf '%q ' "$0" "$@")" </dev/null
 fi
 
-[ "${1:-}" = "--no-build" ] || docker compose build dsh extras
+[ "${1:-}" = "--no-build" ] || docker compose build dsh extras workshop-sandbox
 
 status=0
 echo "== qq-bridge（本机）"
 [ -d qq-bridge/node_modules ] || (cd qq-bridge && npm ci --no-audit --no-fund >/dev/null)
-(cd qq-bridge && node scripts/run-tests.mjs) | tail -3 || status=1
+(cd qq-bridge && node scripts/run-tests.mjs) | sed -n '/^FAIL/p; /^=====/,$p; /通过$/p' || status=1
 
 echo "== qq-bridge（控制面镜像：要 DSH 的测试、persona 校验）"
+project="workshop-test-$$-$RANDOM"
+cleanup() {
+  docker compose -p "$project" rm -sf workshop-sandbox >/dev/null
+  docker volume rm "${project}_workshop-ipc" >/dev/null
+}
+trap cleanup EXIT
+docker compose -p "$project" up -d --no-deps --no-build workshop-sandbox
 docker run --rm --network none -v "$PWD/qq-bridge/scripts:/opt/qq-bridge/scripts:ro" \
+  -v "$PWD/qq-bridge/src:/opt/qq-bridge/src:ro" -v "$PWD/qq-bridge/public:/opt/qq-bridge/public:ro" \
+  -v "$PWD/qq-bridge/dsh:/opt/qq-bridge/dsh:ro" -v "$PWD/qq-bridge/plugins:/opt/qq-bridge/plugins:ro" \
+  -v "$PWD/qq-bridge/config.example.json:/opt/qq-bridge/config.example.json:ro" \
+  -e WORKSHOP_DOCKER_TEST=1 -v "${project}_workshop-ipc:/run/workshop:ro" \
   --entrypoint sh qqbot-control:local -c '
     cd /opt/qq-bridge
-    node scripts/run-tests.mjs --dsh > /tmp/o 2>&1; r=$?; tail -3 /tmp/o; [ $r = 0 ] || exit $r
+    node scripts/run-tests.mjs --dsh > /tmp/o 2>&1; r=$?; tail -3 /tmp/o; [ $r = 0 ] || { sed -n "/^=====/,\$p" /tmp/o; exit $r; }
     DSH_INSTALL_MODULES=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
       node scripts/verify-persona-config.mjs > /tmp/o 2>&1; r=$?; tail -1 /tmp/o; exit $r' || status=1
 
 echo "== extras"
-docker run --rm --network none -v "$PWD/extras:/src:ro" --entrypoint sh qqbot-extras:local -c '
+docker run --rm --network none -v "$PWD/extras:/src:ro" -v "$PWD/roles:/roles:ro" --entrypoint sh qqbot-extras:local -c '
     cp /src/*.py /tmp/ && cd /tmp
-    /opt/extras/venv/bin/python -m unittest test_extras > /tmp/o 2>&1; r=$?; tail -3 /tmp/o; exit $r' || status=1
+    /opt/extras/venv/bin/python -m unittest test_extras test_memory_core test_semantic > /tmp/o 2>&1; r=$?; tail -3 /tmp/o; [ $r = 0 ] || tail -40 /tmp/o; exit $r' || status=1
 
 exit $status

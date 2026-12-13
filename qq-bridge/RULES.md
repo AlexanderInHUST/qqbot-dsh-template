@@ -21,6 +21,20 @@
 6. **家里外面分开**：家里以外的群看不到私聊和家里群的内容（src/privacy-policy.js；extras 的记忆、人物卡按来路过滤）。
 7. **preset 解析不回落**：会话的 preset 找不到就不建会话，不会被 DSH 套上默认的 standard。
 
+## QQ 能力目录
+
+- `src/qq-capabilities.js` 保存原生工具的带角色参数、描述、请求映射和超时；`src/capabilities/domains/qq.js` 声明开关、依赖、MCP 补充项和外部效果；`registry.js` 合并角色变体，`policy.js` 计算开关。图片、转发和文件页仍走 MCP。不要在面板或预设手抄一份列表。
+- `src/http/admin/` 处理配置，工具表单只提交有变化的布尔值。`src/http/agent/` 处理会话复核、文字、文件和生成任务入口。管理端和工具仍共用原 HTTP 服务及鉴权；其余业务路由在 `src/app/console-server.js`。工具新增后同步更新装配和执行两侧，不影响旧路径。
+- `reply` 依赖 `sendMessage`，文字引用同样检查；开人物卡时，轻量记忆只新写话题与念头，旧印象仍能查看和维护。开关关闭后执行端即时拒绝，DSH 重启才刷新注册。无在线清单时面板显示未知，不把配置当成注册证明。
+- `src/capabilities/receipts.js` 只记录状态、计数、编号、耗时。旧调用日志的参数及错误仍沿用脱敏逻辑。任务入队不算送达；未确认的付费任务计入当日预算，先按任务编号和提供方记录核实，不自动再次提交。新记录保留 `ok`，以 `status` 区分 `unknown` 与 `failed`。停用或回滚前先处理在途任务，不回放外发。
+- 在 `qq-bridge` 下执行 `node scripts/capability-report.mjs --json` 查看隔离配置的 QQ 工具投影，不是线上 DSH 全量实测。`node scripts/run-tests.mjs test-capabilities test-native-tools test-qq-model-view` 核对开关、工具描述与回执。修改预设后同步生成补丁，重建时 Bridge 与 DSH 使用同一版代码。
+
+## 技能工坊
+
+- `qq_skill_run` 只让聊天和自由时间提出非私密需求、查询建议与运行本窗口已批准的技能。不能借用自由时间的分享权限。夜间只按窗口提交工具计数和公开目录，不提交会话材料。不得接收聊天模型提供的实现、评语或发布命令。不能启用 DSH 的本地 `skill` 工具来代替工坊。
+- 只允许已注册的 Opus 5.5 生成、总结和复核。JS 只能在独立 Docker 内的 QuickJS/WASM 执行，不能执行上传文件或工作区副本。程序不获得 QQ、文件、原始网络、定时任务、人格或记忆写入权限。新版本和回退都从控制台操作。
+- `node --test scripts/test-workshop.mjs` 用假模型、临时 SQLite 和本地 HTTP 验证。运行边界、存档与启停见 `../docs/SKILL-WORKSHOP.md`。
+
 ## 黑话学习
 
 - 普通群聊消息进滚动窗口，攒够 `slang.extractMinMessages` 条交给独立的 DSH 学习会话（qq-chat）提取疑似黑话；它只读文本，输出不发到 QQ。

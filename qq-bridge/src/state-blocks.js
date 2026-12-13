@@ -20,7 +20,7 @@ export const STATE_BLOCKS = {
   self: { version: 1, fields: ['mood', 'life', 'sleptAt', 'sleptKey', 'upLateAt', 'selfAvatar', 'selfClaims', 'away', 'playHold', 'gameRest'] },
   play: { version: 1, fields: ['freeTimeHistory', 'readPages', 'playShares', 'playLog', 'playStartedAt', 'playEndedAt', 'lastPlaySay', 'playSessions', 'proactiveNextAt'] },
   jobs: { version: 1, fields: ['drawLog', 'videoLog', 'notes', 'avatarDescs'] },
-  reminders: { version: 1, fields: ['reminders'] },
+  reminders: { version: 1, fields: ['reminders', 'reminderHistory'] },
   runtime: { version: 1, fields: ['paused', 'replyGates', 'aliveAt'] },
 };
 export const CONVERSATION_VERSION = 1;

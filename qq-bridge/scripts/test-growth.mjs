@@ -138,5 +138,47 @@ await test('bridge：喜欢、兴趣变了【你现在】写一句她自己的�
 }, { profile: { age: 8, birthday: false, born: '2026-11-04', regions: { age: '你今年 8 岁。' }, drawStyle: '', videoStyle: '',
   notices: [{ text: '你发现自己最近迷上了数独。', date: '2026-11-10' }, { text: '你发现：没那么爱堆雪人了', date: '2026-11-09' }] } }));
 
+await test('成长缓存：离线重启保留两层语气，空档案不重新导入，不串角色', async () => {
+  const files = { 'roles/测试鱼.md': CARD + '\n<!-- grow:voice -->原来的声音<!-- /grow:voice -->',
+    'roles/另一张.md': CARD, 'state/current-role.json': { role: '测试鱼' } };
+  const config = { socialV2: { growth: { enabled: true }, speech: { endpoint: 'never-export', model: 'test' } } };
+  const card = { ok: true, regions: { voice: '后来学会的说法', age: '长大了' }, birthday: true, revision: 'v1' };
+  let response = card;
+  let seeds = 0;
+  const fetch = async (url) => {
+    if (String(url).endsWith('/seed')) seeds++;
+    if (!response) throw new Error('offline');
+    return { ok: true, json: async () => response };
+  };
+  const start = () => bridgeHarness({ files, config, globals: { fetch } });
+  const first = await start();
+  let original;
+  try {
+    await first.refreshGrowthV2();
+    original = first.personaSnapshotV2();
+    assert.equal(original.voice, '后来学会的说法');
+    assert.ok(original.systemFileMatches);
+    assert.doesNotMatch(JSON.stringify(original), /never-export/);
+    files['state/growth-last-good.json'] = fs.readFileSync(path.join(first.temp, 'state/growth-last-good.json'), 'utf8');
+  } finally { await first.close(); }
+  response = null;
+  const second = await start();
+  try {
+    await second.refreshGrowthV2();
+    const restored = second.personaSnapshotV2();
+    assert.equal(restored.source, 'cache');
+    assert.equal(restored.degraded, true);
+    assert.equal(restored.effective, original.effective);
+    assert.equal(restored.voice, original.voice);
+    assert.equal(second.birthdayLineV2(), '');
+    response = { ok: true, empty: true };
+    await second.refreshGrowthV2();
+    assert.equal(seeds, 0);
+    assert.equal(second.personaSnapshotV2().voice, original.voice);
+    second.writeRoleState('另一张', 'active');
+    assert.equal(second.growthV2(), null);
+  } finally { await second.close(); }
+});
+
 if (failures) { console.error(`${failures} failed`); process.exit(1); }
 console.log('test-growth: all passed');

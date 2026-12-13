@@ -23,7 +23,6 @@ export function createCast(app) {
       traitChars: Math.max(0, num(c.traitChars, 100)),
     };
   }
-  const extrasUrlV2 = (route) => String(cfg.socialV2?.longTermMemory?.url ?? 'http://extras:8940/recall').replace(/\/recall$/, route);
 
   // 她给的 people：QQ 号（"123" / "qq:123"），去重，最多 maxPeople 个；有不对的返回 error
   function castIdsV2(raw) {
@@ -53,7 +52,7 @@ export function createCast(app) {
       const hash = crypto.createHash('sha256').update(img.buffer).digest('hex');
       let desc = old?.hash === hash ? old.desc : '';
       if (!desc) {
-        const res = await fetch(extrasUrlV2('/describe-avatar'), {
+        const res = await fetch(app.extrasUrlV2('/describe-avatar'), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ mimeType: img.mimeType, data: img.buffer.toString('base64'), who: 'other' }),
@@ -79,7 +78,7 @@ export function createCast(app) {
 
   async function castCardsV2(key, ids) {
     try {
-      const res = await fetch(extrasUrlV2('/people/cast'), {
+      const res = await fetch(app.extrasUrlV2('/people/cast'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ subjects: ids.map((id) => `qq:${id}`), key }),

@@ -17,6 +17,8 @@
     "blockedKeywords": ["政治", "共产党", "习近平", "台独", "六四", "色情", "约炮", "裸聊", "黄图", "血腥", "自杀", "开盒"]
   },
   "memory": {
+    "associations": true,
+    "semanticScopes": ["home", "group", "private", "initiate", "play"],
     "maxPerSubject": 40,
     "maxPerOwner": 300,
     "maxSelf": 80,

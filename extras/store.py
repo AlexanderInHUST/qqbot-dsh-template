@@ -4,17 +4,21 @@ import json
 import os
 import re
 import tempfile
-import threading
+import memory_core
 
 DATA_DIR = os.environ.get("EXTRAS_DATA_DIR", "/data")
 EXTRAS_CONFIG = os.environ.get("EXTRAS_CONFIG", "/config/extras.json")
 BRIDGE_CONFIG = os.environ.get("BRIDGE_CONFIG", "/config/qq-bridge.json")
 
 # One lock for all state files: tool calls are rare, contention is not a concern.
-LOCK = threading.RLock()
+LOCK = memory_core.StateLock(DATA_DIR)
 
 
 def load_json(path: str, default):
+    name = LOCK.route(path)
+    if name:
+        with LOCK.transaction() as conn:
+            return memory_core.read(conn, name, default)
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -23,6 +27,11 @@ def load_json(path: str, default):
 
 
 def save_json(path: str, data) -> None:
+    name = LOCK.route(path)
+    if name:
+        with LOCK.transaction() as conn:
+            memory_core.write(conn, name, data)
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:

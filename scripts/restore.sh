@@ -39,6 +39,12 @@ for vol in $VOLUMES; do
   test -f "$SRC/${vol}.tar.gz" || { echo "缺少 $SRC/${vol}.tar.gz" >&2; exit 1; }
   gzip -t "$SRC/${vol}.tar.gz" || { echo "$SRC/${vol}.tar.gz 坏了" >&2; exit 1; }
 done
+if tar -tzf "$SRC/extras-state.tar.gz" | grep -Ex '(\./)?(\.memory-sqlite-v1|memory-core/memory\.db)' >/dev/null; then
+  docker run --rm -i --network none -v "$PWD/extras:/code:ro" --entrypoint sh qqbot-extras:local -ec '
+    tar -xzf - -C /tmp memory-core/memory.db
+    python3 -B /code/migrate_core.py check --root /tmp
+  ' <"$SRC/extras-state.tar.gz"
+fi
 if [ "$KIND" = "weekly" ] && [ ! -d "$ATTACHMENTS/v1" ]; then
   echo "提醒：$ATTACHMENTS 下没有会话里的图，这次只恢复卷，图要另外从网盘拉（见开头）" >&2
 fi

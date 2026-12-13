@@ -103,7 +103,8 @@ export function createLife(app) {
   }
   function extrasUrlV2(pathname) {
     const ltm = cfg.socialV2?.longTermMemory ?? {};
-    return String(ltm.url ?? 'http://extras:8940/recall').replace(/\/recall$/, pathname);
+    const recall = String(ltm.url ?? 'http://extras:8940/recall');
+    return pathname === '/recall' ? recall : recall.replace(/\/recall$/, pathname);
   }
   // 人格一句话：extras 体会心情、定计划、写日记、想念头、核对说的话时用。以前 extras 自己写死一句
   // “活泼、爱玩、嘴有点贫、偶尔闹小脾气的女孩子”，和人格卡（爱玩爱闹、偶尔装小大人的小孩）对不上（2026-10-24）。
@@ -520,8 +521,10 @@ export function createLife(app) {
         ? initiateBlockReason(L.initiates, k, now, { ...ck, perTargetPerDay: 0, minIntervalMinutes: 0 })
         : initiateBlockReason(bedOnly ? L.initiates.filter((x) => !x.big) : L.initiates, k, now, ck);
       if (why) { skipped.push(`${k} ${why}`); continue; }
-      const toldToday = toldTodayV2(st, now);
-      targets.push({ key: k, label: convLabelV2(k, st), silenceMinutes: Math.round(silence), lastLines: chatLinesV2(st, 0, 10),
+      const protectedMemory = cfg.socialV2?.memoryPrivacy?.enabled === true;
+      const toldToday = protectedMemory ? [] : toldTodayV2(st, now);
+      targets.push({ key: k, label: convLabelV2(k, st), silenceMinutes: Math.round(silence),
+        lastLines: protectedMemory ? undefined : chatLinesV2(st, 0, 10),
         ...(toldToday.length ? { toldToday } : {}),
         ...(outside ? { outside: true, note: '普通群，不是家里人：只想跟群里最近聊的、大家都能接的事，别带私聊和家里群的事' }
           : bedtime ? { bedtime: true, note: '快睡觉了：睡前跟家里人分享今天玩到、看到的最想说的一两件事；别再问之前问过、催过的事' }
@@ -577,6 +580,7 @@ export function createLife(app) {
 
   return {
     exports: {
+      extrasUrlV2,
       appraiseChatMoodV2,
       appraiseMoodV2,
       chatLinesV2,

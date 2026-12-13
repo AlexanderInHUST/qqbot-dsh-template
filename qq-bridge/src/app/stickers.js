@@ -2,7 +2,7 @@
 // 2026-10-24 从 bridge.js 的 main() 里拆出来，代码原样搬过来的；用到的别处的东西都从 app 拿（见 bridge.js 里“装配拆出去的模块”）。
 import { truncateText } from '../md-to-plain.js';
 import { safeFetchBuffer } from '../safe-fetch.js';
-import { applyStickerNote, findSticker, formatStickerList, loadStickerStore, markStickerUsed, mergeStickerLibrary, saveStickerStore } from '../sticker-lib.js';
+import { applyStickerNote, findSticker, loadStickerStore, markStickerUsed, mergeStickerLibrary, saveStickerStore } from '../sticker-lib.js';
 
 export function createStickers(app) {
   const {
@@ -61,13 +61,6 @@ export function createStickers(app) {
     }
   }
 
-  // 返回给 AI 的表情列表（带本地认知）。
-  async function listStickersForV2(query = '', count = 48, force = false) {
-    const synced = await syncStickerLibrary(force);
-    const entries = synced?.entries ?? stickerEntries;
-    return formatStickerList(entries, query, count);
-  }
-
   // 取单个表情的图片字节（多模态用）。
   async function getStickerImageData(stickerId) {
     const synced = await syncStickerLibrary(false);
@@ -114,24 +107,7 @@ export function createStickers(app) {
       throw new Error(`表情 ${entry.id} 的图片下载失败（QQ CDN 网络异常或地址已失效）：${error?.message ?? error}`);
     }
     segments.push({ type: 'image', data: { file: 'base64://' + image.buffer.toString('base64') } });
-    // 与文本发送共用 sendChain，保证“先文字后表情”的真人顺序不被并发工具调用打乱。
-    let sendResolve;
-    let sendReject;
-    const sendResult = new Promise((resolve, reject) => {
-      sendResolve = resolve;
-      sendReject = reject;
-    });
-    app.sendChain = app.sendChain.then(async () => {
-      try {
-        // 真人发表情前通常会有短暂停顿，避免“文字刚发完表情立刻跟上”的机械感。
-        await sleep(randInt(800, 2000));
-        assertSendAllowed();
-        sendResolve(await app.qqOut(key, segments, { origin: 'her', timeoutMs: 15000 }));
-      } catch (error) {
-        sendReject(error);
-      }
-    });
-    const data = await sendResult;
+    const data = await queueSegments(key, segments, assertSendAllowed, 15000, options.beforeSend);
     // 更新本地使用统计
     const updated = markStickerUsed(stickerEntries, entry.id, 'sticker');
     stickerEntries = updated.entries;
@@ -139,31 +115,23 @@ export function createStickers(app) {
     return { entry: updated.entry, messageId: data?.message_id ?? null };
   }
 
-  // qqbot_agent：发一张现成的图（截图），和表情一样走 sendChain、发前再过一次发送闸门。
-  async function sendImageBufferV2(key, buffer) {
-    return sendSegmentsV2(key, [{ type: 'image', data: { file: 'base64://' + buffer.toString('base64') } }]);
+  function queueSegments(key, segments, assertSendAllowed, timeoutMs, beforeSend) {
+    return app.enqueueSend(key, async (slot) => {
+      await sleep(randInt(800, 2000));
+      await slot();
+      assertSendAllowed();
+      beforeSend?.();
+      return app.qqOut(key, segments, { origin: 'her', timeoutMs });
+    });
+  }
+
+  async function sendImageBufferV2(key, buffer, beforeSend) {
+    return sendSegmentsV2(key, [{ type: 'image', data: { file: 'base64://' + buffer.toString('base64') } }], { beforeSend });
   }
 
   // 一条 QQ 消息可以带多段（几张图 + 一句话），沙雕图转发用
   async function sendSegmentsV2(key, segments, opts = {}) {
-    const assertSendAllowed = captureSendGuard(key);
-    let sendResolve;
-    let sendReject;
-    const sendResult = new Promise((resolve, reject) => {
-      sendResolve = resolve;
-      sendReject = reject;
-    });
-    app.sendChain = app.sendChain.then(async () => {
-      try {
-        await sleep(randInt(800, 2000));
-        assertSendAllowed();
-        // 视频上传要久一点（video.js 传 timeoutMs）
-        sendResolve(await app.qqOut(key, segments, { origin: 'her', timeoutMs: Number(opts.timeoutMs) || 30000 }));
-      } catch (error) {
-        sendReject(error);
-      }
-    });
-    const data = await sendResult;
+    const data = await queueSegments(key, segments, captureSendGuard(key), Number(opts.timeoutMs) || 30000, opts.beforeSend);
     return { messageId: data?.message_id ?? null };
   }
 

@@ -168,6 +168,13 @@ try {
     await check('v2ProvideRecommendations', false);
     const firstTool = page.locator('[data-v2-tool]').first();
     await reveal('[data-v2-tool]');
+    assert.equal(await page.locator('[data-v2-tool]').count(), 43);
+    assert.equal(await page.locator('[data-v2-tool="skills"]').isChecked(), false);
+    assert.equal(await page.locator('[data-v2-tool="sendVoice"]').isChecked(), false);
+    assert.equal(await page.locator('[data-v2-tool="setStickerRemark"]').isChecked(), false);
+    assert.match(await page.locator('#v2Tools').textContent(), /注册未知/);
+    const partial = await page.evaluate(() => v2ToolLogStatus({ status: 'delivered', receipt: { sent: 1, remaining: 2 } }));
+    assert.match(partial, /部分送达.*确认 1.*未发 2/);
     await firstTool.setChecked(false);
     const body = await clickWrite('#v2ConfigSaveTop', '/api/socialV2/config');
     assert.equal(body.wake.recommendedSleepMinMs, 420000);
@@ -180,11 +187,40 @@ try {
     assert.equal(body.send.maxSendPerMinute, 0);
     assert.equal(body.provideRecommendations, false);
     assert.equal(body.tools[await firstTool.getAttribute('data-v2-tool')], false);
-    // The lower save button must submit the same complete configuration.
-    await page.waitForFunction(() => document.getElementById('v2AgentPreset').value === 'contract-v2');
-    assert.deepEqual(await clickWrite('#v2ConfigSave', '/api/socialV2/config'), body);
+    assert.deepEqual(body.tools, { getPrompt: false });
+    await page.waitForFunction(() => document.querySelector('[data-v2-tool="getPrompt"]')?.defaultChecked === false);
+    assert.deepEqual(await clickWrite('#v2ConfigSave', '/api/socialV2/config'), { ...body, tools: {} });
     assert.deepEqual(await clickWrite('#v2PauseBtn', '/api/socialV2/activity'), { paused: true });
     assert.deepEqual(await clickWrite('#v2ResumeBtn', '/api/socialV2/activity'), { paused: false });
+  });
+
+  await test('Workshop review, isolated preview, publication and pause', async () => {
+    const grants = [{ action: 'water', url: 'https://example.org/water' }];
+    const item = { id: 'garden', title: '测试花园', version: 1, revision: 0, stage: 'pending', scope: 'private:123' };
+    const calls = [];
+    await page.route('**/api/workshop', async route => {
+      const body = route.request().postDataJSON();
+      calls.push(body);
+      if (body.op === 'publish') Object.assign(item, { active: item.id, stage: 'approved', revision: 1 });
+      if (body.op === 'pause') Object.assign(item, { active: null, revision: 2 });
+      await route.fulfill({ json: { ok: true, grants, items: [item], artifact: { spec: { initial: { water: 0 }, actions: { water: {} } } }, state: { water: 1 } } });
+    });
+    try {
+      await (await reveal('#workshopLoad')).click();
+      const box = page.locator('#workshopItems');
+      await box.locator('summary').click();
+      assert.equal(await box.getByText('批准发布').count(), 0);
+      await box.getByText('查看定义与演练').click();
+      await box.getByText('演练一步').click();
+      await box.getByText(/"water": 1/).waitFor();
+      await box.getByLabel(/允许 water GET/).check();
+      await box.getByText('批准发布').click();
+      await box.locator('summary').filter({ hasText: '当前使用' }).click();
+      await box.getByText('暂停', { exact: true }).click();
+      await box.locator('summary').filter({ hasText: '已审核' }).waitFor();
+      assert.deepEqual(calls.map(body => body.op), ['list', 'detail', 'preview', 'publish', 'list', 'pause', 'list']);
+      assert.deepEqual(calls[3], { id: 'garden', revision: 0, op: 'publish', grants });
+    } finally { await page.unroute('**/api/workshop'); }
   });
 
   await test('Slang add, search, confirm modal, tab switching and parameter contracts', async () => {
@@ -406,6 +442,23 @@ try {
     assert.equal(motion.page, 'none', '页面切换动画应在 reduced-motion 下关闭');
     assert.equal(motion.transition, '0s', '过渡应在 reduced-motion 下关闭');
     await calm.close();
+  });
+
+  await test('成长审阅：核对原文、导出、批准、撤回单条', async () => {
+    await navigate('persona');
+    await page.locator('#growthReview > summary').click();
+    await page.getByText('原文：遇到不懂的会直接问').waitFor();
+    for (const [selector, suffix] of [['#growthExport', /^persona-\d+\.json$/], ['#speechExport', /^speech-\d+\.json$/]]) {
+      const [download] = await Promise.all([page.waitForEvent('download'), page.locator(selector).click()]);
+      assert.match(download.suggestedFilename(), suffix);
+      assert.equal(await download.failure(), null);
+    }
+    await page.getByRole('button', { name: '批准这条' }).click();
+    await page.locator('#growthItems summary').filter({ hasText: '已批准' }).click();
+    await page.getByRole('button', { name: '撤回这条' }).click();
+    await page.waitForFunction(() => document.getElementById('growthItems').children.length === 0);
+    assert.equal(fixture.state.proposal.status, 'reverted');
+    await page.locator('#growthReview > summary').click();
   });
 
   await test('人格管理：新建 → 载入编辑 → 保存修改 → 重命名 → 删除', async () => {

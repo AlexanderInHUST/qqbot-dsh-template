@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鱼妹 · 说话样本</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#222e2e;background:#f6f8f8;font:15px/1.65 system-ui,'Microsoft YaHei',sans-serif}
+header{position:sticky;top:0;background:#fff;border-bottom:1px solid #dce3e3;z-index:1}
+.bar,main{max-width:794px;margin:auto;padding:18px 24px}
+.bar{display:flex;align-items:center;gap:14px}
+img{width:44px;height:52px;object-fit:contain}
+h1{font-size:19px;line-height:1.35;margin:0 0 2px}
+small,.byline,time,#status{font-size:13px;color:#627171}
+.bar a{margin-left:auto;color:#00685e;font-weight:600;text-underline-offset:4px;white-space:nowrap}
+progress{display:block;appearance:none;border:0;height:4px;width:100%;accent-color:#138d79}
+progress::-webkit-progress-bar{background:#e7efee}progress::-webkit-progress-value{background:#138d79}
+.byline{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+article{background:white;border:1px solid #dce3e3;border-radius:8px;margin-bottom:16px;padding:18px 22px}
+article:has(:checked){border-color:#8ebeb5}
+h2{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:14px;margin:0 0 16px}
+time{margin-left:auto;font-weight:400}
+.index{font-size:13px;font-variant-numeric:tabular-nums;color:#627171}
+.line{display:grid;grid-template-columns:58px 1fr;gap:10px;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere;color:#566363}
+.name{font-size:13px;line-height:24px;color:#677776}
+.reply{border-left:3px solid #269580;padding:10px 12px;background:#eef8f5;margin:13px 0 15px}
+.reply .name{color:#006353;font-weight:600}.reply .line{color:#122d28;margin:3px 0;font-size:16px}
+fieldset{display:flex;gap:6px;padding:0;border:0;margin:0;min-width:0}
+label{flex:1;text-align:center;padding:8px 2px;cursor:pointer;border-radius:6px;background:#f2f5f6;font-size:14px}
+label:hover{background:#e7eeee}label:has(:focus-visible){outline:2px solid #116cca}
+input{vertical-align:middle;margin:0 6px 2px 0;accent-color:currentColor}
+label:has(:checked){color:#075d50;background:#d3f0e6;font-weight:600}
+label:nth-child(2):has(:checked){color:#952f38;background:#fbe1e4}
+label:nth-child(3):has(:checked){color:#755211;background:#ffefc6}
+@media(max-width:540px){.bar,main{padding:12px}.bar{gap:8px}article{padding:14px 12px}h1{font-size:17px}.line{grid-template-columns:45px 1fr;gap:6px}img{width:34px;height:44px}.bar a{font-size:14px}}
+</style>
+<header><div class="bar"><img src="data:image/png;base64,__AVATAR__" alt=""><div><h1>鱼妹 · 说话样本</h1><div id="status" role="status"></div></div><a id="download">导出评选结果</a></div><progress aria-label="已评进度" value="0"></progress></header>
+<main><div class="byline"><span id="date"></span><span id="storage"></span></div><div id="list"></div></main>
+<script type="application/json" id="data">__BATCH__</script>
+<script>
+const batch = JSON.parse(document.querySelector('#data').textContent);
+const storageKey = 'fish-review-' + batch.id;
+const choices = {like:'像她',unlike:'不像她',unsure:'不确定'};
+const votes = {};
+const download = document.querySelector('#download');
+const progress = document.querySelector('progress');
+progress.max = batch.samples.length;
+document.querySelector('#date').textContent = batch.date + ' · 近七天';
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch {}
+function update() {
+  progress.value = Object.keys(votes).length;
+  document.querySelector('#status').textContent = `已评 ${progress.value} / ${progress.max}`;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(votes));
+    document.querySelector('#storage').textContent = '进度已存到本浏览器';
+  } catch { document.querySelector('#storage').textContent = '浏览器未保存进度'; }
+  if (download.href) URL.revokeObjectURL(download.href);
+  download.download = `鱼妹评选-${batch.id}.json`;
+  download.href = URL.createObjectURL(new Blob([JSON.stringify({batch:batch.id, votes})], {type:'application/json'}));
+}
+function add(parent, tag, text = '', className = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  parent.append(node);
+  return node;
+}
+function line(container, who, text) {
+  const row = add(container, 'div', '', 'line');
+  add(row, 'span', who, 'name');
+  add(row, 'span', text);
+}
+batch.samples.forEach((sample, index) => {
+  const item = add(document.querySelector('#list'), 'article');
+  const title = add(item, 'h2');
+  add(title, 'span', String(index + 1).padStart(2, '0'), 'index');
+  add(title, 'span', sample.place + (sample.play ? ' · 自由时间' : ''));
+  add(title, 'time', sample.date.slice(5));
+  sample.context.forEach(turn => line(item, turn.who, turn.text));
+  const reply = add(item, 'div', '', 'reply');
+  sample.lines.forEach((text, position) => line(reply, position ? '' : '鱼妹', text));
+  const options = add(item, 'fieldset');
+  options.setAttribute('aria-label', `第 ${index + 1} 组像鱼妹吗？`);
+  for (const [value, label] of Object.entries(choices)) {
+    const option = add(options, 'label');
+    const radio = add(option, 'input');
+    Object.assign(radio, {type:'radio',name:sample.id,value});
+    if (saved[sample.id] === value) { radio.checked = true; votes[sample.id] = value; }
+    radio.onchange = () => { votes[sample.id] = value; update(); };
+    option.append(label);
+  }
+});
+update();
+</script>
+</html>

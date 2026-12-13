@@ -178,7 +178,6 @@ export function createDraw(app) {
     if (!looksLikeImageBuffer(buf)) throw new Error(`${model}：返回的不是图片`);
     return buf;
   }
-  // 先用 model，失败（没了、限流、超时、出错）换 fallbackModel；审核拒了不换
   async function generateV2(prompt, cast = '') {
     const c = drawCfgV2();
     const full = `${c.style}\n${prompt}${cast}`;
@@ -193,8 +192,9 @@ export function createDraw(app) {
       } catch (error) {
         const why = error?.name === 'TimeoutError' || error?.name === 'AbortError' ? `${model}：${Math.round(timeoutMs / 1000)} 秒没画完` : (error?.message ?? String(error));
         log(`[画画] ${why}${error?.refused ? '（审核没过，不换模型）' : ''}`);
-        lastError = Object.assign(new Error(why), { refused: !!error?.refused });
-        if (error?.refused) break;
+        const rejected = error?.status >= 400 && error.status < 500 && error.status !== 408;
+        lastError = Object.assign(new Error(why), { refused: !!error?.refused, resultUnknown: !rejected });
+        if (error?.refused || ![404, 429].includes(error?.status) || !app.v2ToolEnabled('draw')) break;
       }
     }
     throw lastError ?? new Error('没有可用的模型');

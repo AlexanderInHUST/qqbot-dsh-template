@@ -225,12 +225,14 @@ await test('自由时间做给聊天：发到小群，记成 play 发的', () =>
   assert.match(h.videoPromptLineV2(PLAY), /发到.*了/);
 }));
 
-await test('重启前没做完的：算没做成，记着告诉她', () => fixture(async ({ h }) => {
+await test('重启前已提交的：没有回执记未知，不能重新下单', () => fixture(async ({ h, creates }) => {
   const e = h.socialV2.videoLog.find((x) => x.id === 'vleft');
   assert.equal(e.ok, false);
-  assert.match(h.videoPromptLineV2(PRIV), /没做成：做到一半被打断了/);
+  assert.equal(e.status, 'unknown');
+  assert.equal(creates.length, 0);
+  assert.match(h.videoPromptLineV2(PRIV), /结果尚未确认/);
 }, { files: { 'state/social-v2.json': {
-  videoLog: [{ id: 'vleft', at: Date.now() - 60000, key: PRIV, from: PRIV, prompt: '一只兔子', ok: null }],
+  videoLog: [{ id: 'vleft', taskId: 'vendor1', at: Date.now() - 60000, key: PRIV, from: PRIV, prompt: '一只兔子', ok: null }],
 } } }));
 
 await test('people：视频里的人照着头像和人物卡补上样子', () => fixture(async ({ video, settle, creates }) => {

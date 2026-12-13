@@ -5,3 +5,6 @@
 !qq-bridge/
 qq-bridge/node_modules/
 qq-bridge/state/
+qq-bridge/files/
+qq-bridge/scripts/privacy-rules.json
+qq-bridge/src/workshop/sandbox/node_modules/

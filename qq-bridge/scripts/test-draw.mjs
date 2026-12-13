@@ -118,6 +118,9 @@ await test('私聊里画：马上返回，画好了发出去、存下来、记�
   assert.match(r.data.hint, /今天还能画 99 张/);
   const e = await settle(r.data.id);
   assert.equal(e.ok, true, e.error);
+  const outcomes = h.readToolLog().filter(row => row.operationId === r.data.id);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].status, 'delivered');
   assert.equal(e.model, 'gpt-image-2.5-flare-2026-09-08');
   assert.equal(imageCalls.length, 1);
   assert.equal(imageCalls[0].auth, 'Bearer fixture-key');
@@ -193,7 +196,7 @@ await test('还在画的时候唤醒提示里写着“还在画”，排在后�
   assert.doesNotMatch(h.drawPromptLineV2(HOME), /还在画/);
 }, { image: async () => { await new Promise((resolve) => setTimeout(resolve, 300)); return { status: 200, json: { data: [{ b64_json: PNG.toString('base64') }] } }; } }));
 
-await test('主模型不行（429、超时、没了）就换备用模型', () => fixture(async ({ draw, settle, imageCalls }) => {
+await test('主模型明确限流就换备用模型', () => fixture(async ({ draw, settle, imageCalls }) => {
   const r = await draw(PRIV, { prompt: '一个笑脸太阳' });
   const e = await settle(r.data.id);
   assert.equal(e.ok, true, e.error);
@@ -201,11 +204,13 @@ await test('主模型不行（429、超时、没了）就换备用模型', () =>
   assert.deepEqual(imageCalls.map((c) => c.model), ['gpt-image-2.5-flare-2026-09-08', 'gpt-image-2']);
 }, { image: async (model) => (model === 'gpt-image-2' ? { status: 200, json: { data: [{ b64_json: PNG.toString('base64') }] } } : { status: 429, json: { error: { message: 'rate limited' } } }) }));
 
-await test('超时也换', () => fixture(async ({ draw, settle, imageCalls }) => {
+await test('付费请求超时不再次下单，按未知保留额度并提示核对', () => fixture(async ({ h, draw, settle, imageCalls }) => {
   const r = await draw(PRIV, { prompt: '一只企鹅' });
   const e = await settle(r.data.id);
-  assert.equal(e.ok, true, e.error);
-  assert.deepEqual(imageCalls.map((c) => c.model), ['gpt-image-2.5-flare-2026-09-08', 'gpt-image-2']);
+  assert.equal(e.status, 'unknown');
+  assert.equal(h.todayJobsV2('draw'), 1);
+  assert.equal(imageCalls.length, 1);
+  assert.match(await wakeText(h, PRIV), /结果尚未确认/);
 }, { image: async (model) => {
   if (model === 'gpt-image-2') return { status: 200, json: { data: [{ b64_json: PNG.toString('base64') }] } };
   throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
@@ -246,7 +251,7 @@ await test('两个模型都不行：没画成，不算今天的张数', () => fi
   const r2 = await draw(HOME, { prompt: '两棵树' });
   assert.match(r2.data.hint, /今天还能画 99 张/, '没画成的不算');
   await settle(r2.data.id);
-}, { image: async () => ({ status: 503, json: { error: { message: 'model not found' } } }) }));
+}, { image: async () => ({ status: 404, json: { error: { message: 'model not found' } } }) }));
 
 await test('正在聊的时候画好了：插一句【画好了】', () => fixture(async ({ h, draw, settle, busy, steersTo }) => {
   busy(HOME);
@@ -319,6 +324,18 @@ await test('没配 key 就画不了', () => fixture(async ({ draw }) => {
   assert.equal(r.status, 503);
   assert.match(r.data.error, /画不了/);
 }, { env: {} }));
+
+await test('已排队的画在开工前撤权，不调用模型、不投递', () => fixture(async ({ h, draw, settle, imageCalls, sent }) => {
+  h.socialV2.drawLog = [{ at: Date.now(), startedAt: Date.now(), ok: true, id: 'prior' }];
+  const result = await draw(PRIV, { prompt: '海豹' });
+  assert.equal(result.data.queued, true);
+  h.cfg.socialV2.tools.draw = false;
+  const job = await settle(result.data.id);
+  assert.equal(job.ok, false);
+  assert.equal(imageCalls.length, 0);
+  assert.equal(sent.some(call => call.action === 'send_private_msg'), false);
+  assert.equal(h.readToolLog().find(row => row.operationId === result.data.id)?.status, 'cancelled');
+}, { socialV2: { draw: { minIntervalMs: 400 } } }));
 
 await test('工具关了就 403', () => fixture(async ({ draw }) => {
   const r = await draw(PRIV, { prompt: '一朵花' });

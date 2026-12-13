@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Offline console preview. No production modules, credentials, state, or network clients are loaded. */
 import http from 'node:http';
+import { toolPanel } from '../src/capabilities/registry.js';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -287,6 +288,9 @@ function usageRecentFixture() {
 export function makeFixtureState() {
   return {
     role: '小鲸鱼', roleMode: 'active', paused: false,
+    proposal: { id: 'sample', time: 1795000000, status: 'pending', sources: ['sample-1'],
+      evidence: [{ events: { first: '2026-11-14', second: '2026-11-18' } }],
+      change: { sec: '性格', op: 'grow', old: '遇到不懂的会直接问', text: '遇到不懂的会先猜一下再问', why: '最近爱猜谜' } },
     roles: ['小鲸鱼', '温柔助手', '技术伙伴'],
     roleContents: {
       小鲸鱼: '# 小鲸鱼\n\n- 性格：好奇、爱接梗，遇到不懂的会直接问\n- 说话风格：简短，偶尔用 emoji',
@@ -364,6 +368,9 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
       if (method === 'GET') {
         switch (path) {
           case '/api/status': return json({ ok: true, dshReady: true, role: state.role, roleMode: state.roleMode, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456789 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
+          case '/api/selfProfile': return json({ ok: true, profile: { proposals: [state.proposal] }, revision: 'sample', activeRevision: 'sample' });
+          case '/api/personaSnapshot': return json({ ok: true, snapshot: { effective: '测试人格', captured: 123, hashes: { effective: 'sample' } } });
+          case '/api/speech': return json({ ok: true, samples: [{ drafts: ['好'], candidate: ['好呀'], model: 'sample', voiceHash: 'sample' }] });
           case '/api/roles': return json({
             roles: state.roles.slice(),
             summaries: state.roles.map((name) => {
@@ -434,7 +441,7 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           });
           case '/api/whitelist': return json(state.whitelist);
           case '/api/sessions': return json({ sessions: state.sessions });
-          case '/api/socialV2/config': return json({ ok: true, config: state.v2 });
+          case '/api/socialV2/config': return json({ ok: true, config: state.v2, toolPanel: toolPanel({ socialV2: state.v2 }) });
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
           case '/api/socialV2/tool-log': return json({ ok: true, entries: state.toolLog });
           case '/api/socialV2/feedback': return json({ ok: true, entries: state.feedback });
@@ -493,6 +500,9 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
       }
       if (method === 'POST') {
         switch (path) {
+          case '/api/selfProfile/decision':
+            state.proposal.status = { approve: 'approved', revert: 'reverted', reject: 'rejected' }[body.action];
+            return json({ ok: true });
           case '/api/role': state.role = body.role; return json({ ok: true });
           case '/api/roles/create': state.roles.push(body.name); state.roleContents[body.name] = body.content ?? ''; return json({ ok: true, role: body.name, warnings: [] });
           case '/api/roles/update': state.roleContents[body.name] = body.content ?? ''; return json({ ok: true, role: body.name, chars: String(body.content ?? '').length, warnings: [] });
@@ -527,7 +537,7 @@ export async function startConsoleFixture({ port = 0, htmlPath, logWrites = fals
           case '/api/dsh/effort': state.dshEffort = body.reasoningEffort; return json({ ok: true, reasoningEffort: body.reasoningEffort });
           case '/api/role-mode': state.roleMode = body.mode; return json({ ok: true });
           case '/api/whitelist': state.whitelist = body; return json({ ok: true });
-          case '/api/socialV2/config': state.v2 = body; return json({ ok: true });
+          case '/api/socialV2/config': state.v2 = { ...body, tools: { ...state.v2.tools, ...body.tools } }; return json({ ok: true });
           case '/api/socialV2/activity': state.paused = body.paused; return json({ ok: true });
           case '/api/socialV2/tool-log/clear': state.toolLog = []; return json({ ok: true });
           case '/api/socialV2/feedback-clear': state.feedback = []; return json({ ok: true });

@@ -27,8 +27,6 @@ export function createReminders(app) {
   // 主人：晚安只在小群说，大群除非正在聊，不然没必要突然插一句。家里以外的群不让记这种提醒。
   // 只拦定时间的（等人说话的“他睡了告诉大家”照记）。
   const BEDTIME_NOTE_RE = /晚安|(说|讲|打招呼).{0,8}(去睡|睡觉|要睡)/;
-  // 最近一次拼进各会话唤醒提示的到点提醒 id，投递成功后标成已看到（见 deliverPromptNow），和 playPromptRequests 一个道理
-  const reminderPromptIds = new Map();
   function remindersOfV2(key) {
     return (Array.isArray(socialV2.reminders) ? socialV2.reminders : []).filter((r) => r.key === key);
   }
@@ -37,7 +35,7 @@ export function createReminders(app) {
     return whenV2(t);
   }
   function reminderListV2(key, now = Date.now()) {
-    return remindersOfV2(key).filter((r) => !r.firedAt).sort((a, b) => a.due - b.due).map((r) => ({ id: r.id, when: r.wait ? `等${r.wait.who}${r.wait.words.length ? `说“${r.wait.words.join('/')}”` : '说话'}，最晚 ${reminderWhenTextV2(r.due, now)}` : reminderWhenTextV2(r.due, now), note: r.note }));
+    return remindersOfV2(key).sort((a, b) => a.due - b.due).map((r) => ({ id: r.id, when: r.firedAt ? '已到点，待确认' : r.wait ? `等${r.wait.who}${r.wait.words.length ? `说“${r.wait.words.join('/')}”` : '说话'}，最晚 ${reminderWhenTextV2(r.due, now)}` : reminderWhenTextV2(r.due, now), note: r.note }));
   }
   // ── 等人说话的提醒（2026-10-23 晚：妈妈让她“爸爸睡了告诉我”，她说“他一睡我就告诉你”，可她根本没法知道，后来是爸爸自己说的）
   const REMINDER_WAIT_DEFAULT_MINUTES = 180;
@@ -114,14 +112,36 @@ export function createReminders(app) {
     }
     return `你 ${whenV2(r.at)} 在这里说好等 ${defang(w.who)}${w.words.length ? `说“${defang(w.words.join('/'))}”` : '说话'}，可一直等到现在也没等到。原来要做的：${defang(r.note)}。没等到就算了，事情过去了就别再提；要提也只照实说一句，别追问、别催，别编成已经等到了。`;
   }
+  function closeReminderV2(reminder, status, now) {
+    if (!socialV2.reminders.includes(reminder)) return;
+    socialV2.reminders = socialV2.reminders.filter((item) => item !== reminder);
+    const { id, key, note, at, due, shownAt, tries } = reminder;
+    socialV2.reminderHistory = [...(socialV2.reminderHistory || []),
+      { id, key, note, at, due, shownAt, tries, status, closedAt: now }].slice(-200);
+  }
+
   function remindMeV2(key, body, now = Date.now()) {
     if (!Array.isArray(socialV2.reminders)) socialV2.reminders = [];
     const cancel = String(body?.cancel ?? '').trim();
+    const done = String(body?.done ?? '').trim();
+    if (done) {
+      if (cancel) return { ok: false, error: '完成和取消只能选一个' };
+      const reminder = remindersOfV2(key).find((item) => item.id === done);
+      if (!reminder) {
+        const completed = socialV2.reminderHistory?.some((item) => item.key === key && item.id === done && item.status === 'done');
+        return completed ? { ok: true, done } : { ok: false, error: '这里没有这条约定' };
+      }
+      closeReminderV2(reminder, 'done', now);
+      app.flushSocialV2State();
+      return { ok: true, done };
+    }
     if (cancel) {
       const before = socialV2.reminders.length;
-      socialV2.reminders = socialV2.reminders.filter((r) => r.key !== key || (cancel !== 'all' && r.id !== cancel));
+      for (const item of remindersOfV2(key)) {
+        if (cancel === 'all' || item.id === cancel) closeReminderV2(item, 'cancelled', now);
+      }
       const n = before - socialV2.reminders.length;
-      saveSocialV2State();
+      app.flushSocialV2State();
       if (n) log(`[提醒] ${key} 取消了 ${n} 条`);
       return n
         ? { ok: true, cancelled: n, reminders: reminderListV2(key, now), hint: '取消了。' }
@@ -141,7 +161,7 @@ export function createReminders(app) {
     }
     if (!hasMinutes && !atText && !wait) {
       const list = reminderListV2(key, now);
-      return { ok: true, reminders: list, hint: list.length ? '这些是这里记着、还没到点的。' : '这里没有记着的事。要记就填 note 和 minutes（或 at）。' };
+      return { ok: true, reminders: list, hint: list.length ? '这些是这里记着的事，确认兑现后用 done=id。' : '这里没有记着的事。要记就填 note 和 minutes（或 at）。' };
     }
     if (!note) return { ok: false, error: 'note 不能为空：写清楚到点要做什么' };
     if (SENSITIVE_RE.test(note)) return { ok: false, error: '内容含敏感信息', status: 403 };
@@ -165,7 +185,7 @@ export function createReminders(app) {
     if (socialV2.reminders.length >= REMINDERS_MAX) return { ok: false, error: '记着的事太多了，先做完几件' };
     const id = `r${(now % 1e8).toString(36)}${(reminderSeq++).toString(36)}`;
     socialV2.reminders.push({ id, key, note, at: now, due, ...(wait ? { wait } : {}) });
-    saveSocialV2State();
+    app.flushSocialV2State();
     const asleep = asleepAtV2(due);
     if (wait) {
       log(`[提醒] ${key} 记了一件事，等 ${wait.who}${wait.words.length ? ` 说“${wait.words.join('/')}”` : ' 说话'}（${wait.in === 'any' ? '哪里都算' : wait.in}），最晚 ${reminderWhenTextV2(due, now)}：${note}`);
@@ -184,27 +204,40 @@ export function createReminders(app) {
   function dueRemindersV2(key) {
     return remindersOfV2(key).filter((r) => r.firedAt && !r.shownAt);
   }
-  function reminderPromptLineV2(key, now = Date.now()) {
+  function receiptHintV2(reminder) {
+    const verify = reminder.deliveries ? '上次没有确认。先查最近已发和任务记录，不确定时别重复发送。' : '';
+    return `（id ${reminder.id}）${verify}确认兑现后用 qq_remind_me(done="${reminder.id}")，不再做用 cancel。`;
+  }
+  function reminderPromptLineV2(key, now = Date.now(), ctx) {
     const due = dueRemindersV2(key);
     const later = remindersOfV2(key).filter((r) => !r.firedAt).sort((a, b) => a.due - b.due);
-    reminderPromptIds.set(key, due.map((r) => r.id));
+    if (ctx) ctx.reminderIds = due.map((item) => item.id);
     let text = '';
     if (due.length) {
-      text += `【到点了】你之前在这里说好要做的事，现在到时间了：\n${due.map((r) => (r.wait ? `- ${reminderFiredTextV2(r, key)}${r.due < Number(r.firedAt) - 10 * 60000 ? `（那时候你在睡觉，现在才叫你）` : ''}` : `- ${whenV2(r.at)} 你记下的${r.due < Number(r.firedAt) - 10 * 60000 ? `（本来是 ${whenV2(r.due)}，那时候你在睡觉）` : ''}：${defang(r.note)}`)).join('\n')}\n\n`;
+      text += '【到点了】你之前在这里说好要做的事，现在到时间了：\n';
+      for (const item of due) {
+        const late = item.due < item.firedAt - 10 * 60000 ? `（本来是 ${whenV2(item.due)}，那时候你在睡觉）` : '';
+        const task = item.wait ? reminderFiredTextV2(item, key) : `${whenV2(item.at)} 你记下的：${defang(item.note)}`;
+        text += `- ${task}${late} ${receiptHintV2(item)}\n`;
+      }
+      text += '\n';
     }
     if (later.length) {
-      text += `【你记着的事】${later.map((r) => `${r.wait ? `等${defang(r.wait.who)}${r.wait.words.length ? `说“${defang(r.wait.words.join('/'))}”` : '说话'}（最晚 ${reminderWhenTextV2(r.due, now)}）` : reminderWhenTextV2(r.due, now)} ${defang(r.note)}（id ${r.id}）`).join('；')}。做了或者不用做了就 qq_remind_me(cancel=id)。\n\n`;
+      text += `【你记着的事】${later.map((r) => `${r.wait ? `等${defang(r.wait.who)}${r.wait.words.length ? `说“${defang(r.wait.words.join('/'))}”` : '说话'}（最晚 ${reminderWhenTextV2(r.due, now)}）` : reminderWhenTextV2(r.due, now)} ${defang(r.note)}（id ${r.id}）`).join('；')}。做了就 qq_remind_me(done=id)，不用做了用 cancel。\n\n`;
     }
     return text;
   }
-  // 唤醒提示投递成功：拼进去的到点提醒算她看到了，删掉
-  function markRemindersShownV2(key) {
-    const ids = reminderPromptIds.get(key);
-    reminderPromptIds.delete(key);
+  function recordDeliveryV2(item, now) {
+    item.shownAt = Math.max(now, item.firedAt || 0);
+    item.deliveries = (item.deliveries || 0) + 1;
+  }
+  function markRemindersShownV2(key, ids) {
     if (!ids?.length) return;
     const set = new Set(ids);
-    socialV2.reminders = (socialV2.reminders || []).filter((r) => !(r.key === key && set.has(r.id)));
-    saveSocialV2State();
+    for (const item of remindersOfV2(key)) {
+      if (!item.shownAt && set.has(item.id)) recordDeliveryV2(item, Date.now());
+    }
+    app.flushSocialV2State();
   }
   function turnRunningV2(key) {
     const sid = app.state.sessions?.[key];
@@ -332,13 +365,24 @@ export function createReminders(app) {
         if (r.due > now) continue;
         const key = r.key;
         if (now - r.due > REMINDER_STALE_MS || !isSessionAllowed(key)) {
-          socialV2.reminders = socialV2.reminders.filter((x) => x !== r);
+          closeReminderV2(r, 'expired', now);
           changed = true;
           log(`[提醒] ${key} 的“${r.note}”过了太久没叫到，算了`);
           continue;
         }
         if (night && !ownerAwakeV2(key)) continue; // 睡着呢，醒了再叫
         const st = getSocialV2State(key);
+        if (r.shownAt) {
+          if (now - r.shownAt < 10 * 60000 || isConversationBusyV2(key, st)) continue;
+          if (r.deliveries >= 3) {
+            closeReminderV2(r, 'unconfirmed', now);
+            log(`[提醒] ${key} ${r.id} 三次投递后仍未确认`);
+            changed = true;
+            continue;
+          }
+          delete r.shownAt;
+          changed = true;
+        }
         if (!r.firedAt) {
           r.firedAt = now;
           changed = true;
@@ -346,10 +390,10 @@ export function createReminders(app) {
           if (turnRunningV2(key)) {
             // 正在这里聊：直接插一句进去
             try {
-              const accepted = await api.sessions.prompt({ sessionId: app.state.sessions[key], mode: 'steer', content: [{ type: 'text', text: `【到点了】${key}（令牌 ${st.agentToken}）${reminderFiredTextV2(r, key)}\n手上这句聊完就去做；已经做过了、或者大家早不提了，就算了。` }] });
+              const accepted = await api.sessions.prompt({ sessionId: app.state.sessions[key], mode: 'steer', content: [{ type: 'text', text: `【到点了】${key}（令牌 ${st.agentToken}）${reminderFiredTextV2(r, key)}\n${receiptHintV2(r)}` }] });
               if (accepted?.result?.ok) {
-                r.shownAt = now;
-                socialV2.reminders = socialV2.reminders.filter((x) => x !== r);
+                recordDeliveryV2(r, now);
+                app.flushSocialV2State();
                 log(`[提醒] ${key} 正在聊，插了一句【到点了】`);
                 continue;
               }
@@ -364,7 +408,7 @@ export function createReminders(app) {
           r.tries = (Number(r.tries) || 0) + 1;
           changed = true;
           if (r.tries > 5) {
-            socialV2.reminders = socialV2.reminders.filter((x) => x !== r);
+            closeReminderV2(r, 'undelivered', now);
             log(`[提醒] ${key} 叫了 5 次都没叫到，算了：${r.note}`);
             continue;
           }

@@ -5,69 +5,39 @@
 //   DSH agent 回复/提问/审批 → events.mux 事件流 → 本进程 → send_msg → QQ
 //
 // 用法：node src/bridge.js （先编辑 ../config.json）
-import { inNightSleep, proactiveSlot, nextClockTime, minutesUntilClock } from './proactive-schedule.js';
-import { animatedSheet, sheetNote } from './gif-frames.js';
-import { activities as freeTimeActivities, activityOf, pickActivities, ideasText, varietyHint } from './free-time.js';
-import { activityMultipliers, bestThought, clockMinutes, inClockWindow, initiateBlockReason, initiateCfg, initiateCfgFor, likedKinds, markInitiateAnswered, moodBubbleDelta, moodPhase, moodTalkFactor, updateInterest } from './inner-life.js';
 import fs from 'node:fs';
+import { mergeToolSettings, toolDefaults } from './capabilities/policy.js';
+import { lookupTool } from './capabilities/registry.js';
+import { finishToolCall } from './capabilities/receipts.js';
 import os from 'node:os';
-import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import yaml from 'js-yaml';
-import { extractPresetPrefix, presetPromptBlockers, presetPromptWarnings, renderPresetPromptYaml } from './preset-prompt.js';
-import { GEN1_ROLE_LINE_RE, applyGrowRegions, parseRoleSections, roleCharStats, roleSectionReport, selectRoleText } from './role-card.js';
+import { extractPresetPrefix } from './preset-prompt.js';
+import { GEN1_ROLE_LINE_RE, applyGrowRegions, parseRoleSections, roleCharStats, selectRoleText } from './role-card.js';
 import { fileURLToPath } from 'node:url';
 import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
-import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
+import { mdToPlain, splitForQQ, truncateText } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
-import { looksLikeUnfinished } from './v2-wait.js';
-import { DynamicReplyGate, talkValueFor } from './reply-gate.js';
 import { ownerTitleHere } from './privacy-policy.js';
 import { browserOfTool, notePageFromResult, pickScreenshotTab } from './browser-tabs.js';
-import { compactModelMessage, dateTimeText, defang, isStickerMedia, stickerSummaryText } from './qq-model-view.js';
-import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
-import { AUDIO_EXTS, cleanupTemp, describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
+import { dateTimeText, isStickerMedia, stickerSummaryText } from './qq-model-view.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { markAlarmSent, newRxWatchState, rxWatchConfig, rxWatchStep } from './rx-watch.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
-import { extractForwardIds, forwardIdFromData, sanitizeForwardId, formatForwardResponse } from './forward.js';
+import { extractForwardIds, forwardIdFromData } from './forward.js';
 import { normalizeUsage, resolvePriceTable } from './model-prices.js';
 import { createTokenLedger } from './token-ledger.js';
 import { createScheduler } from './scheduler.js';
-import {
-  loadSlang,
-  saveSlang,
-  upsertSlangEntry,
-  buildSlangContext,
-  buildExtractionPrompt,
-  buildResearchPrompt,
-  parseExtractionJson,
-  parseResearchJson,
-  createSlangEntry,
-  mergeEvidence,
-  SLANG_STATUS,
-  SLANG_MAX_ENTRIES
-} from './slang-learner.js';
-import {
-  loadStickerStore,
-  saveStickerStore,
-  mergeStickerLibrary,
-  findSticker,
-  formatStickerList,
-  buildStickerContext,
-  buildStickerStrategyHint,
-  applyStickerNote,
-  markStickerUsed
-} from './sticker-lib.js';
 import { createSlang } from './app/slang.js';
 import { createStickers } from './app/stickers.js';
 import { createVoice } from './app/voice.js';
 import { createConsoleServer } from './app/console-server.js';
 import { createMedia } from './app/media.js';
 import { createHumanSend } from './app/human-send.js';
+import { createExpression } from './app/expression.js';
+import { createTextDelivery } from './app/text-delivery.js';
 import { createV2State } from './app/v2-state.js';
 import { createFreeTime } from './app/free-time.js';
 import { createV2Messages } from './app/v2-messages.js';
@@ -476,17 +446,6 @@ function presetStatus(name) {
   };
 }
 
-// 回复审计：agent 回复若命中以下特征（本机路径/凭据），硬性拦截不发送。
-// 宁可误拦，不可泄露。
-// DSH MCP 发送类工具：一旦 AI 在回合里调用过这些工具，说明消息已经由工具发出，
-// 桥接应跳过该回合的自动转发，避免“工具发一条 + 自动转发一条”的重复。
-const SEND_TOOL_RE = /^(?:mcp__snowluma__)?qq_(send_group_message|send_private_message|reply|send_burst|send_message)$/;
-function isSendToolName(name) {
-  return SEND_TOOL_RE.test(String(name ?? ''));
-}
-
-
-
 // 已知的二代 agent token 集合：日志/活动/出站文本统一脱敏，防止令牌被模型泄露到 QQ。
 const KNOWN_AGENT_TOKENS = new Set();
 
@@ -723,36 +682,6 @@ function loadConfig() {
       enabled: true,
       agentPreset: 'qq-chat-v2',
       provideRecommendations: true,
-      tools: {
-        getPrompt: true,
-        getUnread: true,
-        getRecent: true,
-        socialState: true,
-        sendGroup: true,
-        sendPrivate: true,
-        reply: true,
-        sendBurst: true,
-        sendMessage: true,
-        waitMessages: true,
-        feedback: true,
-        getMyRecent: true,
-        getMessageDetail: true,
-        getActiveMembers: true,
-        setWakeConfig: true,
-        markRead: true,
-        memory: true,
-        getImages: true,
-        getForwardMsg: true,
-        sendPoke: true,
-        listStickers: true,
-        getStickerImage: true,
-        sendSticker: true,
-        setStickerRemark: false,
-        stickerNote: true,
-        collectSticker: true,
-        getSelfImage: true,
-        peekPlay: true
-      },
       wake: {
         defaultMode: 'diving',
         recommendedDefaultInfinite: true, // 默认下一次唤醒是否无限期（true=永久潜水等条件；false=有限时长）
@@ -847,43 +776,7 @@ function loadConfig() {
     }
   };
 
-  // socialV2.tools 需要与默认值深度合并：旧 config.json 若缺少新增工具开关，
-  // 不能因为外层 spread 覆盖而丢失默认开关。
-  cfg.socialV2.tools = {
-    getPrompt: true,
-    getUnread: true,
-    getRecent: true,
-    socialState: true,
-    sendGroup: true,
-    sendPrivate: true,
-    reply: true,
-    sendBurst: true,
-    sendMessage: true,
-    waitMessages: true,
-    feedback: true,
-    getMyRecent: true,
-    getMessageDetail: true,
-    getActiveMembers: true,
-    setWakeConfig: true,
-    markRead: true,
-    memory: true,
-    slangQuery: true,
-    slangSubmit: true,
-    getImages: true,
-    getForwardMsg: true,
-    sendPoke: true,
-    listStickers: true,
-    getStickerImage: true,
-    sendSticker: true,
-    setStickerRemark: false,
-    stickerNote: true,
-    collectSticker: true,
-    getSelfImage: true,
-    peekPlay: true,
-    sendVoice: false,
-    ...(cfg.socialV2.tools ?? {})
-  };
-
+  cfg.socialV2.tools = mergeToolSettings(toolDefaults, cfg.socialV2.tools);
   // socialV2.voice：语音发送（把准备好的音频文件当 QQ 语音发出去）。
   // dir 为相对仓库根目录的语音库路径；AI 的 qq_send_voice 默认只能从这个目录取文件，
   // 绝对路径需要显式开 allowAbsolutePath（默认关，避免 prompt injection 读到任意本地文件）。
@@ -1518,8 +1411,7 @@ async function main() {
   // qqbot_agent：被内容审核掐断的一轮要从历史里剪掉（wake.js 的 handleRefusedTurnV2 → forkSessionV2）
   const idleSeqs = new Map(); // sessionId -> 最后一个不在回合里的事件 seq（fork 的切点）
   const turnCuts = new Map(); // sessionId -> {base, output}：这一轮开始前的切点、这一轮她做没做过事
-  const toolCallNames = new Map(); // sessionId -> Map<callId, toolName>：用于结果日志关联工具名
-  const pendingSendToolCalls = new Map(); // sessionId -> Set<callId>：等待 tool/result 的发送类调用
+  const toolCalls = new Map();
   // reserved2 防“忘记设置唤醒条件”：key -> 当前是否等待 AI 处理唤醒回合 / 本回合已更新唤醒配置 / 连续未设置次数
   const pendingWakeKeys = new Set();
   // key -> 开始等待的时间戳（带租约）：正在执行 qq_wait_for_messages 长轮询的会话，防止同一会话并发挂起。
@@ -1838,10 +1730,9 @@ async function main() {
     sessionModels.delete(sessionId);
     modelAppliedSessions.delete(sessionId);
     sendToolSucceededSessions.delete(sessionId);
-    pendingSendToolCalls.delete(sessionId);
     v2TurnStartAt.delete(sessionId);
     turnLeaseNoted.delete(sessionId);
-    toolCallNames.delete(sessionId);
+    toolCalls.delete(sessionId);
     idleSeqs.delete(sessionId);
     turnCuts.delete(sessionId);
     // 退役的会话要退订：否则 _desiredFollows 只增不减，每次重连都会为它重开一条
@@ -2158,8 +2049,27 @@ async function main() {
   let sessionEpoch = 0;
 
 
-  // QQ 发送队列（顺序发送 + 间隔，避免触发频率限制）
-  let sendChain = Promise.resolve();
+  const sendQueues = new Map();
+  let lastSendSlot = { key: null, at: 0 };
+
+  function reserveSendSlot(key) {
+    const now = Date.now();
+    const spacing = lastSendSlot.key === key ? 0 : Math.max(0, Number(cfg.sendDelayMs) || 0);
+    const at = Math.max(now, lastSendSlot.at + spacing);
+    lastSendSlot = { key, at };
+    return at > now ? sleep(at - now) : undefined;
+  }
+
+  function enqueueSend(key, task) {
+    const previous = sendQueues.get(key) ?? Promise.resolve();
+    const result = previous.then(() => task(() => reserveSendSlot(key)));
+    const release = () => {
+      if (sendQueues.get(key) === tail) sendQueues.delete(key);
+    };
+    const tail = result.then(release, release);
+    sendQueues.set(key, tail);
+    return result;
+  }
   function redactKnownTokensOnly(text) {
     let s = String(text ?? '');
     for (const token of KNOWN_AGENT_TOKENS) {
@@ -2243,8 +2153,14 @@ async function main() {
           },
           body: JSON.stringify(params),
           signal: AbortSignal.timeout(Number(timeoutMs) || SEND_TIMEOUT_MS)
+        }).catch((cause) => {
+          throw Object.assign(new Error(`OneBot ${action} 未收到回执`, { cause }), { deliveryUnknown: true });
         });
-        const body = await res.json().catch(() => ({}));
+        const body = await res.json().catch(() => null);
+        const rejected = body?.status === 'failed' || (Number.isInteger(body?.retcode) && body.retcode !== 0);
+        if (!rejected && (!res.ok || body?.status !== 'ok' || body.retcode !== 0)) {
+          throw Object.assign(new Error(`OneBot ${action} 回执不完整`), { deliveryUnknown: true });
+        }
         if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
           const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl 是否为 OneBot HTTP API 地址）' : '';
           throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
@@ -2268,18 +2184,18 @@ async function main() {
     const assertSendAllowed = captureSendGuard(key);
     const safeMsg = redactKnownTokensOnly(msg);
     const parts = splitForQQ(safeMsg);
-    for (const part of parts) {
-      sendChain = sendChain
-        .then(async () => {
+    return enqueueSend(key, async (slot) => {
+      for (const part of parts) {
+        try {
+          await slot();
           assertSendAllowed();
           await qqOut(key, escapeCqText(part), { origin });
-        })
-        .catch((error) => {
+        } catch (error) {
           log(`QQ 发送失败 (${key}):`, error?.message ?? error);
-        })
-        .then(() => sleep(cfg.sendDelayMs));
-    }
-    return sendChain;
+        }
+        await sleep(cfg.sendDelayMs);
+      }
+    });
   }
 
   async function onebotSend(kind, id, message, replyToMessageId, atUserId = null) {
@@ -2499,6 +2415,7 @@ async function main() {
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    let reminderIds;
     if (opts.wakeReason) {
       if (wakeBlocked()) return skipWake();
       // Build only after session creation: retries may rotate the token, and an
@@ -2506,7 +2423,7 @@ async function main() {
       wakeState = getSocialV2State(key);
       wakeToken = wakeState.agentToken;
       // 各段在 src/app/wake-prompt.js 的 WAKE_SECTIONS 里（长期记忆、别处的事、消息快照也是）
-      ({ text: promptText, snapshot: wakeSnapshot } = await app.composeWakePromptV2(key, opts.wakeReason));
+      ({ text: promptText, snapshot: wakeSnapshot, reminderIds } = await app.composeWakePromptV2(key, opts.wakeReason));
       // qqbot_agent：唤醒前面要加一句话的（被内容审核掐断后重试，wake.js）
       if (opts.wakeNote) promptText = `${opts.wakeNote}\n\n${promptText}`;
     }
@@ -2523,7 +2440,11 @@ async function main() {
       if (!opts.silent) await notifyOwnerOnly(key, `⚠️ 消息未被接受：${safeErrText}`);
       return { ok: false, error: safeErrText };
     }
-    if (opts.wakeReason && key !== PLAY_KEY) { markRemindersShownV2(key); markSelfCheckShownV2(key); }
+    if (opts.wakeReason && key !== PLAY_KEY && isCurrentSession(key, sessionId)
+        && socialV2.conversations.get(canonicalV2Key(key)) === wakeState && wakeState.agentToken === wakeToken) {
+      markRemindersShownV2(key, reminderIds);
+      markSelfCheckShownV2(key);
+    }
     if (opts.wakeReason) { app.markNotesShownV2(key); app.markAwayShownV2(key); }
     if (opts.wakeReason && key === PLAY_KEY && app.playPromptRequests.length) {
       for (const r of app.playPromptRequests) r.done = true;
@@ -3006,12 +2927,8 @@ async function main() {
 
     // 唤醒调度
     const sender = kind === 'group' ? (event.sender?.card || event.sender?.nickname || String(event.user_id)) : '私聊';
-    appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, extractForwardIds(event.message ?? []));
-    // qqbot_agent：记下这条 @ 了她（@ 渲染成群名片，和昵称可能对不上），等待工具据此提前返回
-    if (Array.isArray(event?.message) && event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq) === String(event?.self_id ?? ''))) {
-      const last = getSocialV2State(key).recentMessages.at(-1);
-      if (last && !last.isSelf) last.atSelf = true;
-    }
+    const atSelf = Array.isArray(event.message) && event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq) === String(event.self_id ?? ''));
+    appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, extractForwardIds(event.message ?? []), atSelf);
     notifyDigestV2(key, event.user_id ?? null);
     // 二代同样收集群聊黑话学习素材（AI 自主提交之外，桥接仍自动提取高频陌生词）
     if (kind === 'group') feedSlangWindow(key, sender, plainContent);
@@ -3184,7 +3101,7 @@ async function main() {
     state.sessions[key] = childId;
     reverse.delete(oldId);
     reverse.set(childId, key);
-    for (const m of [collectors, sessionModels, modelAppliedSessions, pendingSendToolCalls, v2TurnStartAt, turnLeaseNoted, toolCallNames, sessionContextTokens, idleSeqs, turnCuts]) m.delete(oldId);
+    for (const m of [collectors, sessionModels, modelAppliedSessions, v2TurnStartAt, turnLeaseNoted, toolCalls, sessionContextTokens, idleSeqs, turnCuts]) m.delete(oldId);
     sendToolSucceededSessions.delete(oldId);
     idleSeqs.set(childId, atSeq);
     api.events.forget?.(oldId);
@@ -3272,7 +3189,7 @@ async function main() {
             // 只有“发送成功”才跳过自动转发；如果工具调用失败，仍允许 AI 的文本正常发出。
             if (frame.event.type === 'turn/start') {
               sendToolSucceededSessions.delete(frame.sessionId);
-              pendingSendToolCalls.delete(frame.sessionId);
+              toolCalls.delete(frame.sessionId);
               v2TurnStartAt.set(frame.sessionId, Date.now());
               turnLeaseNoted.delete(frame.sessionId);
               cancelIdleCompactV2(key);
@@ -3286,35 +3203,27 @@ async function main() {
             if (frame.event.type === 'tool/call') {
               const toolName = String(frame.event.data?.name ?? '');
               const callId = frame.event.data?.callId;
-              const args = sanitizeToolArgs(frame.event.data?.arguments ?? frame.event.data?.input ?? frame.event.data);
-              appendToolLog({ type: 'call', time: new Date().toISOString(), key, sessionId: frame.sessionId, tool: toolName, args });
+              const args = toolName === 'qq_skill_run' ? '{}' : sanitizeToolArgs(frame.event.data?.arguments ?? frame.event.data?.input ?? frame.event.data);
+              appendToolLog({ type: 'call', time: new Date().toISOString(), key, sessionId: frame.sessionId, callId, tool: toolName, args });
               if (callId != null) noteMemoryNoteCallV2(key, toolName, String(callId), frame.event.data?.arguments ?? frame.event.data?.input);
               void noteChatBrowserCallV2(key, frame.sessionId, toolName).catch(() => {});
               if (callId != null) {
-                if (isSendToolName(toolName)) {
-                  let pending = pendingSendToolCalls.get(frame.sessionId);
-                  if (!pending) {
-                    pending = new Set();
-                    pendingSendToolCalls.set(frame.sessionId, pending);
-                  }
-                  pending.add(callId);
-                }
-                let nameMap = toolCallNames.get(frame.sessionId);
-                if (!nameMap) {
-                  nameMap = new Map();
-                  toolCallNames.set(frame.sessionId, nameMap);
-                }
-                nameMap.set(String(callId), toolName);
+                if (!toolCalls.has(frame.sessionId)) toolCalls.set(frame.sessionId, new Map());
+                toolCalls.get(frame.sessionId).set(String(callId), { name: toolName, startedAt: Date.now() });
               }
             }
             if (frame.event.type === 'tool/result') {
               const callId = frame.event.data?.message?.source?.callId;
-              const toolName = callId != null ? (toolCallNames.get(frame.sessionId)?.get(String(callId)) ?? '') : '';
+              const call = callId != null ? toolCalls.get(frame.sessionId)?.get(String(callId)) : null;
+              const toolName = call?.name ?? '';
               const resultBlock = frame.event.data?.message?.content?.[0];
               const resultError = frame.event.data?.message?.isError === true || resultBlock?.isError === true;
               const errorText = resultError ? String(resultBlock?.text ?? resultBlock?.error ?? frame.event.data?.message?.error ?? '') : '';
+              const outcome = call ? finishToolCall(call, resultBlock?.text, resultError) : {};
+              if (call && cfg.socialV2?.tools?.skills) app.noteWorkshopUse(key, toolName, resultError || outcome.status === 'failed');
               appendToolLog({
                 type: 'result',
+                callId, ...outcome,
                 time: new Date().toISOString(),
                 key,
                 sessionId: frame.sessionId,
@@ -3330,16 +3239,9 @@ async function main() {
                 browserLastPageV2[browser] = notePageFromResult(browserLastPageV2[browser], resultText);
               }
               if (callId != null) noteMemoryNoteResultV2(key, toolName, String(callId), resultError);
-              if (callId != null) {
-                toolCallNames.get(frame.sessionId)?.delete(String(callId));
-                const pending = pendingSendToolCalls.get(frame.sessionId);
-                if (pending?.has(callId)) {
-                  pending.delete(callId);
-                  if (pending.size === 0) pendingSendToolCalls.delete(frame.sessionId);
-                  if (!resultError) {
-                    sendToolSucceededSessions.add(frame.sessionId);
-                  }
-                }
+              if (call) toolCalls.get(frame.sessionId).delete(String(callId));
+              if (outcome.receipt?.sent > 0 && lookupTool(toolName)?.effects.countsAsTextReply) {
+                sendToolSucceededSessions.add(frame.sessionId);
               }
             }
             // collector 生命周期见 trackTurnEvent()：只为 turn/start 建、空壳 turn/end 即清。
@@ -3378,8 +3280,7 @@ async function main() {
               turnLeaseNoted.delete(frame.sessionId);
               const sendToolSucceeded = sendToolSucceededSessions.has(frame.sessionId);
               sendToolSucceededSessions.delete(frame.sessionId);
-              pendingSendToolCalls.delete(frame.sessionId);
-              toolCallNames.delete(frame.sessionId);
+              toolCalls.delete(frame.sessionId);
               const turnCut = turnCuts.get(frame.sessionId);
               turnCuts.delete(frame.sessionId);
               // qqbot_agent：被内容审核掐断的：那几条消息换成“被过滤了”、这一轮从历史里剪掉，再叫她一次（wake.js 的 handleRefusedTurnV2）；
@@ -3518,9 +3419,8 @@ async function main() {
         // 否则重连后旧 collector/标记残留会导致回复重复累加或误判。
         collectors.clear(); // 清除旧 turn collector，避免重连后残留导致重复累加
         sendToolSucceededSessions.clear();
-        pendingSendToolCalls.clear();
         v2TurnStartAt.clear();
-        toolCallNames.clear();
+        toolCalls.clear();
         pendingWakeKeys.clear();
         clearAllPendingWakeLeases();
         wakeConfigUpdatedKeys.clear();
@@ -3567,13 +3467,13 @@ async function main() {
     canonicalV2Key, captureSendGuard,
     cfg, clearAllPendingWakeLeases, collectors, compactingKeys,
     convertExampleSpacesToComma, createCappedLogger, deliverPrompt,
-    disarmPendingWakeLease, drainAllPromptQueues, drainPromptQueue, ensureChatModel, ensureSession,
+    disarmPendingWakeLease, drainAllPromptQueues, drainPromptQueue, enqueueSend, ensureChatModel, ensureSession,
     escapeCqText, fetchModelCatalog, findCjkSpaceWarning, findSplitBoundaryWarning,
     forgetAgentToken, forkSessionV2, hardenStateDirAcl, installedPresetYaml,
     isDirectedAtAi, isOwnerId, isSessionAllowed, knownPresetName, 
     listPresetBackups, loadOrCreateConsoleToken, log, markReadCalledKeys, 
     modelAppliedSessions, modelCatalogErrorLogged, normalizeOwnerQQ,
-    normalizeReasoningEffort, onebotSend, outboundSnapshot, ownerLabelFor, pendingSendToolCalls,
+    normalizeReasoningEffort, onebotSend, outboundSnapshot, ownerLabelFor,
     pendingWakeKeys, playEnabledV2, presetSourceYaml, presetStatus, priceTable, promptQueues,
     qqOut, queued, queuedHintAt, randInt, readActivityTail, readConfigObject, readJsonSafe,
     readPresetPromptText, readRoleContent, readRoleState, reconcileSessionPolicies,
@@ -3582,7 +3482,7 @@ async function main() {
     roleWarnings, sanitizeMediaSummary, sanitizeRoleName, saveState, sendToQQ,
     sendToolSucceededSessions, sessionContextTokens, sessionModels, sessionPromises,
     shouldBlockSilentReply, sleep, snowlumaHealthSnapshot, stopRetiredSessionWork,
-    tokenLedger, toolCallNames, turnLeaseNoted, unquoteJsonString, v2TurnStartAt,
+    tokenLedger, toolCalls, turnLeaseNoted, unquoteJsonString, v2TurnStartAt,
     validateRoleContent, validateRoleName, wakeConfigMissCount, wakeConfigUpdatedKeys, withTimeout,
     writeRoleContent, writeRoleState
   };
@@ -3594,7 +3494,6 @@ async function main() {
     selfDisplayName: { get: () => selfDisplayName, set: (value) => { selfDisplayName = value; }, enumerable: true },
     selfNickname: { get: () => selfNickname, set: (value) => { selfNickname = value; }, enumerable: true },
     selfUserId: { get: () => selfUserId, set: (value) => { selfUserId = value; }, enumerable: true },
-    sendChain: { get: () => sendChain, set: (value) => { sendChain = value; }, enumerable: true },
     sessionEpoch: { get: () => sessionEpoch, set: (value) => { sessionEpoch = value; }, enumerable: true },
     state: { get: () => state, set: (value) => { state = value; }, enumerable: true },
     stateDirHardened: { get: () => stateDirHardened, set: (value) => { stateDirHardened = value; }, enumerable: true },
@@ -3607,6 +3506,8 @@ async function main() {
     createConsoleServer(app),
     createMedia(app),
     createHumanSend(app),
+    createExpression(app),
+    createTextDelivery(app),
     createV2State(app),
     createFreeTime(app),
     createV2Messages(app),

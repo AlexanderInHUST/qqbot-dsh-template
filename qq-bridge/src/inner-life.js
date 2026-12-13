@@ -176,8 +176,8 @@ export function initiateBlockReason(initiates, key, now, c) {
 
 // 来了一条别人的消息：最近一次主动找这里、还没人回的那次算回了（私聊 6 小时内、群里 30 分钟内）
 export function markInitiateAnswered(initiates, key, now, c) {
-  const x = initiates.filter((y) => y.key === key && y.sent && !y.answeredAt).at(-1)
-  if (!x) return null
+  const x = initiates.findLast((entry) => entry.key === key && entry.sent)
+  if (!x || x.answeredAt) return null
   const windowMs = (String(key).startsWith('private:') ? c.answerWindowMinutes.private : c.answerWindowMinutes.group) * 60000
   const since = Number(x.sentAt || x.at)
   if (now < since || now - since > windowMs) return null

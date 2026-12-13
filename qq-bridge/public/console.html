@@ -798,6 +798,7 @@ summary {
   margin-top:3px
 }
 .v2-tool-item b {
+  overflow-wrap:anywhere;
   font-family:Consolas,monospace;
   font-size:12px;
   font-weight:500;
@@ -1810,6 +1811,18 @@ button:active:not(:disabled) {
         <p>每条消息发给 AI 时，按 <code>仿真提示词 → 人格提示词 → 本轮消息</code> 的顺序拼装。人格层保存即生效；仿真层需重启 DSH。</p>
       </div>
 
+      <details class="settings-group" id="growthReview">
+        <summary>成长审阅</summary>
+        <div class="settings-content">
+          <div class="row">
+            <button id="growthRefresh" class="small">刷新提案</button>
+            <button id="growthExport" class="small">导出本地人格参照</button>
+            <button id="speechExport" class="small">导出试说盲评样本</button>
+            <span class="meta" id="growthStatus" role="status"></span>
+          </div>
+          <div id="growthItems" style="overflow-wrap:anywhere"></div>
+        </div>
+      </details>
       <h3>人格列表 <span class="meta" id="roleListHint"></span></h3>
       <div id="roleList" class="persona-list">加载中…</div>
 
@@ -1890,41 +1903,16 @@ button:active:not(:disabled) {
         <span class="meta" id="v2ActivityStatus">读取中…</span>
       </div>
 
-      <details class="settings-group"><summary>工具开关（关闭后 AI 不再拿到该工具；需重启 DSH 刷新工具清单，重启前仅调用时拒绝）</summary><div class="settings-content">
-      <div class="v2-tool-list" id="v2Tools">
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getPrompt"> <span><b>qq_get_prompt</b><span class="meta">查看角色卡、推荐值、可用工具、当前唤醒配置</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getUnread"> <span><b>qq_get_unread_messages</b><span class="meta">查看未读消息，不自动标记已读</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getRecent"> <span><b>qq_get_recent_messages</b><span class="meta">查看最近消息，支持 offset 扩大范围</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="socialState"> <span><b>qq_social_state</b><span class="meta">查看当前 WakeConfig、未读数、上次唤醒原因等</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendGroup"> <span><b>qq_send_group_message</b><span class="meta">向指定群发送一条纯文本消息</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendPrivate"> <span><b>qq_send_private_message</b><span class="meta">向指定好友发送一条纯文本消息</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="reply"> <span><b>qq_reply</b><span class="meta">引用/回复某条群消息并发送文本</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendBurst"> <span><b>qq_send_burst</b><span class="meta">按数组分多条发送，桥接自动加真人化间隔</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendMessage"> <span><b>qq_send_message</b><span class="meta">统一发送：一条/多条/引用/自定义或按字数计算间隔</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendPoke"> <span><b>qq_send_poke</b><span class="meta">发送 QQ 拍一拍（群聊传 targetUserId，私聊可省）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="waitMessages"> <span><b>qq_wait_for_messages</b><span class="meta">短暂等待新消息，有新消息立即返回或超时返回</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="feedback"> <span><b>qq_report_feedback</b><span class="meta">向控制台反馈 AI 遇到的问题/困惑</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getMyRecent"> <span><b>qq_get_my_recent_messages</b><span class="meta">查看自己最近发过的消息，避免重复</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getMessageDetail"> <span><b>qq_get_message_detail</b><span class="meta">按 message_id 查看单条消息完整内容</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getImages"> <span><b>qq_get_message_images</b><span class="meta">查看消息中的图片/表情内容</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getForwardMsg"> <span><b>qq_get_forward_msg</b><span class="meta">查看当前会话收到的合并转发消息内容</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getActiveMembers"> <span><b>qq_get_active_members</b><span class="meta">查看最近活跃成员列表</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="setWakeConfig"> <span><b>qq_set_wake_config</b><span class="meta">设置唤醒/潜水条件：无限期、有限时间、@/名字/关键词/概率等</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="markRead"> <span><b>qq_mark_read</b><span class="meta">标记当前未读为已读（看过但决定不回复）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="memory"> <span><b>qq_memory_append / qq_memory_query</b><span class="meta">轻量记忆：话题/想说的话/群友印象</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="slangQuery"> <span><b>qq_slang_query</b><span class="meta">查询已确认黑话/梗/网络表达</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="slangSubmit"> <span><b>qq_slang_submit</b><span class="meta">AI 提交陌生词/黑话给管理员筛选</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="listStickers"> <span><b>qq_list_stickers</b><span class="meta">查看/搜索 QQ 收藏表情（含备注和本地笔记）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getStickerImage"> <span><b>qq_get_sticker_image</b><span class="meta">看图理解没有备注的收藏表情</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendSticker"> <span><b>qq_send_sticker</b><span class="meta">发送收藏表情（一条消息只能一张，不能带文字）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="collectSticker"> <span><b>qq_collect_sticker</b><span class="meta">AI 偶尔收藏别人发的表情并写简短备注</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getSelfImage"> <span><b>qq_get_self_image</b><span class="meta">查看自己的默认 Q 版形象图片</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="stickerNote"> <span><b>qq_sticker_note</b><span class="meta">给表情记录本地含义/标签/用法</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="setStickerRemark"> <span><b>qq_set_sticker_remark</b><span class="meta">修改 QQ 官方表情备注（默认禁用，慎用）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendVoice"> <span><b>qq_send_voice / qq_list_voices</b><span class="meta">发送语音条（只能发语音库里的音频；偶然而为的强表达）</span></span></label>
-      </div>
+      <details class="settings-group"><summary>工具开关 · 配置与执行状态</summary><div class="settings-content">
+      <p class="meta">保存后桥接立即复核权限；DSH 重启后刷新清单。注册数取自该角色最近 10 分钟上报的一个会话，不代表全部会话。通过配置检查仍需满足会话权限、额度等条件。旧版兼容项不在聊天清单中。</p>
+      <div class="v2-tool-list" id="v2Tools"></div>
       <div class="meta" style="margin-top:6px">二代黑话学习：AI 可用 <code>qq_slang_submit</code> 提交陌生词，也可由桥接自动提取；管理员在「黑话词库」页面筛选确认后，词条会自动写入黑话提示词并注入 <code>qq_get_prompt</code> 与后续唤醒。</div>
 
+      </div></details>
+      <details class="settings-group"><summary>技能工坊 · Opus 5.5 创作与应用审核</summary><div class="settings-content">
+        <p class="meta">工具开关中启用后，默认开放主人私聊和独立的自由时间。Opus 5.5 接收非私密目标，夜间根据工具次数和技能目录复盘，不发送聊天历史和应用存档。演练不写入进度，不访问真实数据源。</p>
+        <div class="row"><button type="button" id="workshopLoad">刷新任务</button><button type="button" id="workshopPrev" disabled>上一页</button><button type="button" id="workshopNext" disabled>下一页</button><span id="workshopStatus" role="status"></span></div>
+        <div id="workshopItems"></div>
       </div></details>
 <details class="settings-group"><summary>语音库与语音发送（调试）</summary><div class="settings-content">
       <div class="meta" style="margin-bottom:8px">
@@ -2609,6 +2597,80 @@ let roleEditorState = { mode: 'new', name: '' };
 let roleCache = [];
 let roleInjectMax = 6000;
 
+const growthStatus = document.getElementById('growthStatus');
+const growthItems = document.getElementById('growthItems');
+const growthActions = { approve: '批准这条', reject: '保留原文', revert: '撤回这条' };
+async function loadGrowthReview() {
+  growthItems.replaceChildren();
+  growthStatus.textContent = '读取中…';
+  try {
+    const data = await api('/api/selfProfile');
+    if (!data.ok) throw new Error(data.error);
+    const rows = (data.profile.proposals || []).slice().reverse();
+    const pending = rows.filter(row => row.status === 'pending');
+    const active = data.activeRevision && data.activeRevision === data.revision;
+    growthStatus.textContent = `${pending.length} 条待审 · ${active ? '桥接已同步' : '桥接版本未确认'}`;
+    for (const row of [...pending, ...rows.filter(item => item.status === 'approved')]) {
+      const change = row.change;
+      const section = document.createElement('details');
+      section.open = row.status === 'pending';
+      const dates = [...new Set(row.evidence.flatMap(ref => Object.values(ref.events)))].sort();
+      section.innerHTML = `<summary>${row.status === 'pending' ? '待审' : '已批准'} · ${esc(change.sec)} · ${esc(change.op)} · ${esc(new Date(row.time * 1000).toLocaleDateString())}</summary>
+        <p>原文：${esc(change.old || '无')}</p><p>提案：${esc(change.text || '删除')}</p>
+        ${change.notice ? `<p>近期感受：${esc(change.notice)}</p>` : ''}
+        <div class="meta">理由：${esc(change.why || '未提供')}<br>见闻日期：${esc(dates.join('、') || '无')} · 来源：${esc(row.sources.join('、') || '无')}</div>
+        <div class="row"></div>`;
+      for (const action of row.status === 'pending' ? ['approve', 'reject'] : ['revert']) {
+        const button = document.createElement('button');
+        button.textContent = growthActions[action];
+        button.className = action === 'revert' ? 'small danger' : 'small';
+        button.disabled = !active && action !== 'reject';
+        button.onclick = async () => {
+          const reason = prompt(`${growthActions[action]}「${change.sec}」？审阅理由（可留空）`);
+          if (reason === null) return;
+          button.disabled = true;
+          try {
+            const decision = await api('/api/selfProfile/decision', 'POST', { id: row.id, revision: data.revision, action, reason });
+            if (!decision.ok) throw new Error(decision.error);
+            await loadGrowthReview();
+          } catch (error) {
+            growthStatus.textContent = error.message;
+            button.disabled = false;
+          }
+        };
+        section.querySelector('.row').append(button);
+      }
+      growthItems.append(section);
+    }
+  } catch (error) { growthStatus.textContent = error.message; }
+}
+document.getElementById('growthReview').ontoggle = event => { if (event.target.open) loadGrowthReview(); };
+document.getElementById('growthRefresh').onclick = loadGrowthReview;
+function exportPrivateJson(name, data) {
+  if (!confirm('包含私人人格或对话内容。确认仅保存在本地？')) return false;
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  return true;
+}
+document.getElementById('speechExport').onclick = async () => {
+  try {
+    const { samples, error } = await api('/api/speech');
+    if (!samples?.length) throw new Error(error || '暂无旁路样本');
+    if (exportPrivateJson(`speech-${Date.now()}.json`, { samples })) growthStatus.textContent = `已导出 ${samples.length} 组`;
+  } catch (error) { growthStatus.textContent = error.message; }
+};
+document.getElementById('growthExport').onclick = async () => {
+  try {
+    const { snapshot, error } = await api('/api/personaSnapshot');
+    if (!snapshot?.effective) throw new Error(error || '没有生效中的人格');
+    if (!exportPrivateJson(`persona-${snapshot.captured}.json`, snapshot)) return;
+    growthStatus.textContent = `${snapshot.source} · ${snapshot.hashes.effective.slice(0, 12)}${snapshot.degraded || !snapshot.systemFileMatches ? ' · 版本待核对' : ''}`;
+  } catch (error) { growthStatus.textContent = error.message; }
+};
+
 function setRoleMsg(text, ok) {
   const el = document.getElementById('roleCreateMsg');
   el.textContent = text;
@@ -3062,6 +3124,159 @@ async function sendVoiceFromConsole() {
 }
 
 // ── 二代仿真模式（reserved2）配置 ─────────────────────────────────────────
+function initWorkshop() {
+  const box = document.getElementById('workshopItems');
+  const status = document.getElementById('workshopStatus');
+  const previous = document.getElementById('workshopPrev');
+  const next = document.getElementById('workshopNext');
+  let page = 0;
+  const stages = { summarize: '总结', create: '制作', review: '复核', pending: '待审核', approved: '已审核', rejected: '已拒绝', failed: '未通过', interrupted: '已中断', cancelled: '已取消' };
+  async function request(body) {
+    const result = await api('/api/workshop', 'POST', body);
+    if (!result.ok) throw new Error(result.error);
+    return result;
+  }
+  const report = error => { status.textContent = error.message; };
+  function draw(item) {
+    const row = document.createElement('details');
+    const title = document.createElement('summary');
+    const active = item.active === item.id;
+    title.textContent = `${item.title || '工坊任务'} · v${item.version} · ${active ? '当前使用' : stages[item.stage]} · ${item.scope}${item.program ? ' · Docker JS' : ''}${item.network ? ' · 联网' : ''}${item.risk ? ' · Opus ' + item.risk : ''}`;
+    const meta = document.createElement('p');
+    meta.textContent = `${item.summary || ''} · ${item.id} · 演练 ${item.tests || 0} / 独立复核 ${item.heldOut || 0} 组 · 应用使用 ${item.uses} 次`;
+    meta.style.overflowWrap = 'anywhere';
+    row.append(title, meta);
+    const params = { id: item.id, revision: item.revision };
+    function control(label, task) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.onclick = async () => {
+        button.disabled = true;
+        try { await task(); } catch (error) { report(error); } finally { button.disabled = false; }
+      };
+      row.append(button);
+    }
+    function change(label, op, question) {
+      control(label, async () => {
+        if (!confirm(question || `${label}「${item.title}」v${item.version}？`)) return;
+        await request({ ...params, op });
+        await load(page);
+      });
+    }
+    if (item.stage === 'pending' || item.stage === 'approved') {
+      let opened = false;
+      control('查看定义与演练', async () => {
+        if (opened) return;
+        const { artifact, grants = [] } = await request({ ...params, op: 'detail' });
+        opened = true;
+        const details = document.createElement('pre');
+        details.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto';
+        details.textContent = (artifact.spec.source ? `${artifact.spec.source}\n\n` : '') + JSON.stringify(artifact, null, 2);
+        const action = document.createElement('select');
+        action.setAttribute('aria-label', '演练动作');
+        for (const name of Object.keys(artifact.spec.actions)) action.add(new Option(name, name));
+        const input = document.createElement('textarea');
+        input.setAttribute('aria-label', '演练参数 JSON');
+        input.value = '{}';
+        const output = document.createElement('pre');
+        output.style.cssText = details.style.cssText;
+        let state = artifact.spec.initial;
+        const render = value => { output.textContent = JSON.stringify(value, null, 2); };
+        render({ state });
+        row.append(details, action, input, output);
+        if (grants.length) {
+          const notice = document.createElement('p');
+          notice.textContent = '演练使用模拟数据；发布后由 Bridge 在对应动作执行时读取以下公网数据。';
+          row.append(notice);
+          params.grants = [];
+          const checks = [];
+          for (const grant of grants) {
+            const label = document.createElement('label');
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            checks.push(check);
+            check.onchange = () => { params.grants = grants.filter((entry, index) => checks[index].checked); };
+            label.style.cssText = 'display:block;overflow-wrap:anywhere';
+            label.append(check, `允许 ${grant.action} GET ${grant.url}`);
+            row.append(label);
+          }
+        }
+        control('演练一步', async () => {
+          const result = await request({ ...params, op: 'preview', action: action.value, input: JSON.parse(input.value), state });
+          state = result.state;
+          render(result);
+        });
+        control('重置演练', async () => { state = artifact.spec.initial; render({ state }); });
+        if (!active) change(item.stage === 'pending' ? '批准发布' : '切换到此版本', 'publish');
+      });
+    }
+    if (active) change('暂停', 'pause');
+    if (item.stage === 'pending') change('拒绝', 'reject');
+    change('忘掉整个应用', 'forget', '永久删除这个应用的所有版本和进度？此操作不能撤销。');
+    return row;
+  }
+  async function load(target) {
+    const result = await request({ op: 'list', page: target });
+    page = target;
+    box.replaceChildren(...result.items.map(draw));
+    for (const idea of result.ideas || []) {
+      const line = document.createElement('p');
+      const kinds = { create: '新练习', improve: '改进', merge: '建议合并', retire: '建议暂停' };
+      line.textContent = `${idea.scope} · ${kinds[idea.kind]}：${idea.goal} ${[idea.target, idea.other].filter(Boolean).join(' / ')}`;
+      line.style.overflowWrap = 'anywhere';
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.textContent = '忽略建议';
+      dismiss.onclick = () => request({ op: 'dismiss', id: idea.id }).then(() => load(page)).catch(report);
+      line.append(dismiss);
+      box.prepend(line);
+    }
+    previous.disabled = page === 0;
+    next.disabled = !result.more;
+    status.textContent = result.items.length ? `第 ${page + 1} 页` : '本页暂无任务';
+  }
+  document.getElementById('workshopLoad').onclick = () => load(0).catch(report);
+  previous.onclick = () => load(page - 1).catch(report);
+  next.onclick = () => load(page + 1).catch(report);
+}
+initWorkshop();
+
+function renderToolPanel(rows) {
+  const box = document.getElementById('v2Tools');
+  box.replaceChildren();
+  if (!rows?.length) {
+    box.textContent = '未取得能力清单，不会修改工具开关。';
+    return;
+  }
+  for (const row of rows) {
+    const label = document.createElement('label');
+    label.className = 'v2-tool-item';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.v2Tool = row.flag;
+    input.defaultChecked = row.configured;
+    const info = document.createElement('span');
+    const names = document.createElement('b');
+    names.textContent = row.names.join(' / ');
+    const status = document.createElement('span');
+    status.className = 'meta';
+    const role = row.actors.includes('play') ? '聊天 / 自由时间' : row.actors.length ? '聊天' : '旧版兼容';
+    const registrations = [];
+    if (row.providers.includes('native')) for (const actor of row.actors) {
+      const seen = row.observations.find(item => item.actor === actor);
+      const count = seen ? `已注册 ${seen.count}/${seen.total} (${new Date(seen.at).toLocaleTimeString()})` : '注册未知';
+      registrations.push(`${actor === 'play' ? '自由时间' : '聊天'}原生${count}`);
+    }
+    if (row.providers.some(provider => provider !== 'native')) registrations.push('MCP 注册未知');
+    status.textContent = `${row.title} · ${role} · ${registrations.join(' · ')} · ${row.disabledReason || '配置通过，执行时复核'}`;
+    if (row.requires.length) status.textContent += ` · 依赖 ${row.requires.join('、')}`;
+    info.append(names, status);
+    label.append(input, info);
+    box.append(label);
+  }
+}
+
 async function loadV2Config() {
   try {
     const r = await api('/api/socialV2/config');
@@ -3069,9 +3284,7 @@ async function loadV2Config() {
     document.getElementById('v2Enabled').checked = c.enabled !== false;
     document.getElementById('v2AgentPreset').value = c.agentPreset || '';
     document.getElementById('v2ProvideRecommendations').checked = c.provideRecommendations !== false;
-    document.querySelectorAll('[data-v2-tool]').forEach(el => {
-      el.checked = (c.tools && c.tools[el.dataset.v2Tool] !== false);
-    });
+    renderToolPanel(r.toolPanel);
     const w = c.wake || {};
     document.getElementById('v2WakeDefaultMode').value = w.defaultMode === 'active' ? 'active' : 'diving';
     document.getElementById('v2RecDefaultInfinite').checked = w.recommendedDefaultInfinite !== false;
@@ -3144,7 +3357,9 @@ async function loadV2Config() {
 
 async function saveV2Config() {
   const tools = {};
-  document.querySelectorAll('[data-v2-tool]').forEach(el => { tools[el.dataset.v2Tool] = el.checked; });
+  document.querySelectorAll('[data-v2-tool]').forEach(el => {
+    if (el.checked !== el.defaultChecked) tools[el.dataset.v2Tool] = el.checked;
+  });
   const body = {
     enabled: document.getElementById('v2Enabled').checked,
     agentPreset: document.getElementById('v2AgentPreset').value.trim(),
@@ -3241,6 +3456,15 @@ async function viewV2State() {
 }
 
 function v2ToolLogStatus(entry) {
+  const labels = { waiting: '等待', held: '暂缓', queued: '已入队', completed: '完成', delivered: '已送达', cancelled: '已取消', failed: '失败', unknown: '结果未知' };
+  if (Object.hasOwn(labels, entry.status)) {
+    const partial = entry.status === 'delivered' && entry.receipt?.remaining > 0;
+    const style = partial || ['failed', 'unknown'].includes(entry.status) ? 'r' : ['completed', 'delivered'].includes(entry.status) ? 'g' : 'b';
+    const detail = [entry.operationId, Number.isFinite(entry.elapsedMs) ? `${entry.elapsedMs}ms` : '',
+      entry.receipt?.sent ? `确认 ${entry.receipt.sent}` : '', entry.receipt?.uncertain ? `未知 ${entry.receipt.uncertain}` : '',
+      entry.receipt?.remaining ? `未发 ${entry.receipt.remaining}` : ''].filter(Boolean).join(' · ');
+    return `<span class="pill ${style}">${partial ? '部分送达' : labels[entry.status]}</span><div class="meta">${esc(detail)}</div>`;
+  }
   if (entry.type === 'result') {
     const ok = entry.ok !== false;
     return `<span class="pill ${ok ? 'g' : 'r'}">${ok ? '成功' : '失败'}</span>`;

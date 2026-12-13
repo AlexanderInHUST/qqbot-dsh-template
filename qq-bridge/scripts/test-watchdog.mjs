@@ -30,7 +30,7 @@ await test('工具一直没结果：先记日志，再取消这一轮、告诉�
     await h.checkTurnsV2();
     assert.equal(cancels(h).length, 1);
     assert.equal(cancels(h)[0].params.sessionId, 's-play');
-    await h.sendChain;
+    await h.enqueueSend('private:123', () => {});
     assert.equal(h.calls.sent.length, 1, '告诉主人一声');
     assert.match(String(h.calls.sent[0].text), /bili_watch/);
     await h.checkTurnsV2();

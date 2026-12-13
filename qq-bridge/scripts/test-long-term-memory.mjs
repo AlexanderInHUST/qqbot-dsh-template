@@ -24,8 +24,113 @@ await test('唤醒取长期记忆时带上群号、说话的人和最近聊天�
     assert.ok(req, '要请求 /recall');
     assert.deepEqual(req.body.subjects, ['group:456', 'qq:77777']);
     assert.ok(req.body.query.includes('八号风球'), 'query 要包含最近的聊天内容');
+    assert.equal(req.body.incoming, '你们看台风新闻了吗，香港那边挂八号风球');
     assert.ok(req.body.query.length <= 1500);
   } finally { await h.close(); }
+});
+
+await test('主人私聊等候期间预取合并后的未读，预取失败也只正式召回一次', async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    if (url.endsWith('/recall/prefetch') || url.endsWith('/recall')) {
+      calls.push({ url, body: JSON.parse(init.body) });
+      if (url.endsWith('/prefetch')) throw new Error('offline');
+    }
+    return { ok: true, json: async () => ({ ok: true, entries: [] }) };
+  };
+  const bridge = await bridgeHarness({ globals: { fetch }, config: { socialV2: { wake: { batchWindowMs: 1000 } } } });
+  try {
+    const state = bridge.getSocialV2State('private:123');
+    state.bootstrapSent = true;
+    await bridge.handleIncoming('private', '123', msg(123, 1, '星星'), bridge.cfg);
+    await bridge.handleIncoming('private', '123', msg(123, 2, '还记得吗？'), bridge.cfg);
+    for (let attempt = 0; attempt < 60 && !bridge.calls.prompts.length; attempt++) await sleep(50);
+    assert.equal(bridge.calls.prompts.length, 1);
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].url.endsWith('/recall/prefetch'));
+    assert.deepEqual(calls[0].body, { key: 'private:123', incoming: '星星\n还记得吗？', protected: false });
+    assert.ok(calls[1].url.endsWith('/recall'));
+    assert.equal(calls[1].body.incoming, calls[0].body.incoming);
+  } finally { await bridge.close(); }
+});
+
+await test('取消唤醒、主动发言、非白名单窗口、关闭预取时都不预取', async () => {
+  const bridge = await bridgeHarness({ config: { socialV2: { wake: { batchWindowMs: 1000 } } } });
+  try {
+    const key = 'private:123';
+    const state = bridge.getSocialV2State(key);
+    state.unread = [{ plain: '未读' }];
+    bridge.scheduleWakeV2(key, 'private');
+    bridge.clearSocialV2Timers(key);
+    bridge.scheduleWakeV2(key, 'initiate');
+    await bridge.prefetchMemoryV2('private:456', state);
+    await bridge.prefetchMemoryV2('group:123', state);
+    await sleep(500);
+    bridge.cfg.socialV2.longTermMemory = { prefetch: false };
+    await bridge.prefetchMemoryV2(key, state);
+    assert.ok(!bridge.calls.http.some((call) => call.url.endsWith('/prefetch')));
+  } finally { await bridge.close(); }
+});
+
+await test('群聊唤醒只预取叫她的人的本轮短句，正式召回和预取一致', async () => {
+  const bridge = await bridgeHarness({ config: { socialV2: { wake: { batchWindowMs: 1000 } } } });
+  try {
+    const key = 'group:456';
+    const state = bridge.getSocialV2State(key);
+    const now = Date.now();
+    state.bootstrapSent = true;
+    state.wakeBy = { userId: '77777', at: now };
+    state.unread = [
+      { userId: '77777', time: now - 60000, plain: '前面的话' },
+      { userId: '77777', time: now, plain: '那艘船' },
+      { userId: '77777', time: now, plain: '叫什么来着' },
+      { userId: '88888', time: now, plain: '旁人聊别的' },
+      { userId: '99999', time: now, plain: '自己之前发的', isSelf: true }
+    ];
+    bridge.scheduleWakeV2(key, 'atMention');
+    for (let count = 0; count < 70 && !bridge.calls.prompts.length; count++) await sleep(50);
+    const requests = bridge.calls.http.filter((call) => call.url.includes('/recall'));
+    assert.equal(requests.length, 2);
+    assert.ok(requests[0].url.endsWith('/prefetch'));
+    assert.equal(requests[0].body.incoming, '那艘船\n叫什么来着');
+    assert.equal(requests[1].body.semanticQuery, requests[0].body.incoming);
+    assert.equal(requests[1].body.semanticSpeaker, 'qq:77777');
+    assert.ok(requests[1].body.incoming.includes('旁人聊别的'));
+  } finally { await bridge.close(); }
+});
+
+await test('主动和自由时间只用自己的打算，提醒不借旧聊天外发', async () => {
+  const bridge = await bridgeHarness();
+  try {
+    const state = { unread: [{ userId: '77777', plain: '以前的聊天' }], recentMessages: [],
+      initiateThought: { thought: '想分享刚做的船' }, freeTime: { activityNames: ['百科漫游', '画画'] } };
+    await bridge.longTermMemoryBlockV2('group:456', state, 'initiate');
+    await bridge.longTermMemoryBlockV2('play:main', state, 'proactiveCheck');
+    await bridge.longTermMemoryBlockV2('group:456', state, 'reminder');
+    const requests = bridge.calls.http.filter((call) => call.url.endsWith('/recall'));
+    assert.deepEqual(requests.map((call) => call.body.semanticQuery), ['想分享刚做的船', '百科漫游、画画', '']);
+  } finally { await bridge.close(); }
+});
+
+await test('只有新的对方发言用于强化，经历和事实分开渲染', async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    if (!String(url).endsWith('/recall')) return { ok: true, json: async () => ({}) };
+    calls.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({ ok: true, entries: [
+      { kind: 'episode', text: '一起画的饺子船', updated: '2026-11-20' },
+      { subject: 'self', id: 'test', text: '听说下周有画展', basis: '转述', updated: '2026-11-21' },
+    ] }) };
+  };
+  const bridge = await bridgeHarness({ globals: { fetch } });
+  try {
+    const unread = [{ isSelf: true, plain: '我的旧话' }, { isSelf: false, plain: '船长在吗' }];
+    const text = await bridge.longTermMemoryBlockV2('private:111111', { recentMessages: unread, unread });
+    assert.equal(calls[0].incoming, '船长在吗');
+    assert.ok(calls[0].query.includes('我的旧话'));
+    assert.ok(text.includes('【你们一起经历过】') && text.includes('一起画的饺子船'));
+    assert.ok(text.includes('转述') && !text.includes('undefined'));
+  } finally { await bridge.close(); }
 });
 
 await test('每来一条消息通知 extras 记一笔（只带会话和发言人，不带内容）', async () => {
@@ -68,6 +173,23 @@ const CARDS = [
 ];
 const groupState = () => ({ recentMessages: [
   { userId: '900000001', sender: '阿明', plain: '阿杰你家柯基呢' }, { userId: '77777', sender: '阿杰', plain: '在睡觉' }], unread: [] });
+
+await test('保护模式拒绝未经确认的旧后端，区分主动分享与回复，不注入别处原话', async () => {
+  const calls = [];
+  const bridge = await bridgeHarness({ config: { socialV2: { memoryPrivacy: { enabled: true } } },
+    globals: { fetch: recallFetch(calls, CARDS) } });
+  try {
+    bridge.appendSocialV2Message('private:123', '甲', '另一边的私事', '', false, false, '12', [], '123');
+    assert.equal(bridge.crossSessionBlockV2('group:456'), '');
+    assert.equal(bridge.crossSessionCountOnlyV2('private:123', 'group:456'), true);
+    for (const reason of ['initiate', 'question']) {
+      assert.equal(await bridge.longTermMemoryBlockV2('group:456', groupState(), reason), '');
+    }
+    const requests = calls.filter((row) => row.url.endsWith('/recall')).map((row) => row.body);
+    assert.deepEqual(requests.map((row) => row.proactive), [true, false]);
+    assert.ok(requests.every((row) => row.protected === true));
+  } finally { await bridge.close(); }
+});
 
 await test('人物卡开着：/recall 带 key 和 people，渲染【对人的了解】，大群里主人不叫爸爸', async () => {
   const calls = [];

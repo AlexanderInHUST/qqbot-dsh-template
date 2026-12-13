@@ -21,6 +21,7 @@
 - 不进 evolve 的证据（长大只看她自己的经历），也不进成长记录。
 """
 
+from concurrent.futures import ThreadPoolExecutor, wait
 import datetime
 import json
 import os
@@ -31,6 +32,7 @@ import uuid
 
 import httpx
 
+import discretion
 import memory
 from store import (FEEL_RE, LOCK, bridge_config, extras_config, home_groups, load_json, outside, owner_words, rejection_reason,
                    save_json, source_key, state_path)
@@ -42,6 +44,7 @@ SECTIONS = ("是谁", "我觉得", "看过的", "最近")
 _TECH_SELF = re.compile(r"(?i)(我|自己|鱼妹).{0,12}(模型|api|服务器|跑在|部署|deepseek|接口|中转|token)")
 _CACHE: dict[tuple, tuple[float, bool]] = {}
 _CACHE_LOCK = threading.Lock()
+_CHECKS = ThreadPoolExecutor(max_workers=2, thread_name_prefix='figure-check')
 
 
 def _cfg() -> dict:
@@ -203,11 +206,19 @@ def pick(query: str, key: str | None = None, names: list[str] | None = None, ask
         elif fz:
             fuzzy.append((max(q.rfind(_norm(a)) for a in fz), f, fz[0]))
     chosen = [f for _, f in sorted(exact, key=lambda x: x[0])]  # 最近提到的在前
-    for _, f, alias in sorted(fuzzy, key=lambda x: -x[0]):
-        if len(chosen) >= int(cfg["maxCards"]):
+    fuzzy.sort(key=lambda item: -item[0])
+    deadline = time.monotonic() + 4.5
+    while fuzzy and len(chosen) < int(cfg['maxCards']):
+        room = min(2, int(cfg['maxCards']) - len(chosen))
+        batch, fuzzy = fuzzy[:room], fuzzy[room:]
+        checks = [(_CHECKS.submit(same_thing, figure, alias, query, key, names, ask=ask), figure)
+                  for _, figure, alias in batch]
+        done, pending = wait([job for job, _ in checks], timeout=max(0, deadline - time.monotonic()))
+        chosen.extend(figure for job, figure in checks if job in done and job.result())
+        for job in pending:
+            job.cancel()
+        if pending or time.monotonic() >= deadline:
             break
-        if same_thing(f, alias, query, key, names, ask=ask):
-            chosen.append(f)
     homes = home_groups() if key else set()
     terms = owner_words(aliases=memory._owner_aliases()) + ["爸爸", "妈妈"] if key and outside(key, homes) else []
     out = []
@@ -243,7 +254,7 @@ def _rows_for_day(day: str) -> list[dict]:
     live = [e for e in memory.entries_for(["self"]) if e.get("kind") == "log" and start <= e["created"] < end]
     have = {e["id"] for e in live}
     live += [e for e in memory.archived(["self"], since=start, until=end) if e.get("kind") == "log" and e["id"] not in have]
-    for e in sorted(live, key=lambda e: e["created"]):
+    for e in sorted(discretion.eligible(live), key=lambda e: e['created']):
         src = str(e.get("source") or "")
         # 上心：只看夜里定的 keep 2。她自己填的“超喜欢”太多（11-24 的 69 条里 33 条），以前也算，
         # 只碰到一天的班廷、爱情公寓也建了卡；12-04 起没定 keep 的（3 点那步没跑成、11-24 以前的旧见闻）也不算。
@@ -264,7 +275,7 @@ def _facts_for_day(day: str, cards: list[dict], limit: int) -> list[dict]:
     with LOCK:
         live = [dict(e) for e in memory._load()["entries"] if start <= e.get("created", 0) < end]
     out = []
-    for e in live:
+    for e in discretion.eligible(live):
         if e["subject"] == memory.RULES or e.get("kind") in ("log", "file", "theme", "summary"):
             continue
         if any(any(_hits(f, e["text"])) for f in cards):
@@ -419,7 +430,7 @@ def night(complete, day: str, dry_run: bool = False) -> dict:
             elif fz:
                 related[f["id"]] = f
                 marks[r["id"]] = marks.get(r["id"], "") + f"（只撞上了模糊的名字“{fz[0]}”，先判断是不是在说 {f['name']}）"
-    for t in memory.themes():  # 主题里记着是关于谁的
+    for t in discretion.eligible(memory.themes()):
         fig = t.get("figure")
         if fig:
             for f in every.values():

@@ -14,6 +14,7 @@ import datetime
 import json
 import time
 
+import discretion
 import memory
 from store import LOCK, bridge_config, extras_config, load_json, rejection_reason, save_json, state_path
 
@@ -47,7 +48,7 @@ def _logs(since: float, until: float | None = None) -> list[dict]:
             and since <= e["created"] < (until or float("inf"))]
     have = {e["id"] for e in live}
     arc = [e for e in memory.archived(["self"], since=since, until=until) if e.get("kind") == "log" and e["id"] not in have]
-    return sorted(live + arc, key=lambda e: e["created"])
+    return sorted(discretion.eligible(live + arc), key=lambda e: e['created'])
 
 
 def _similar_old(today: list[dict], old: list[dict], limit: int) -> list[dict]:
@@ -128,7 +129,7 @@ def night(complete, day: str, dry_run: bool = False) -> dict:
         return {"day": day, "logs": 0}
     old = _logs(start - float(cfg["lookbackDays"]) * DAY, start)
     old = _similar_old(today, old, int(cfg["maxOld"]))
-    existing = sorted(memory.themes(), key=lambda t: -float(t.get("updated") or 0))[: int(cfg["maxThemesShown"])]
+    existing = sorted(discretion.eligible(memory.themes()), key=lambda t: -float(t.get('updated') or 0))[: int(cfg['maxThemesShown'])]
     prompt = PROMPT.format(
         bot=bridge_config().get("botName") or "鱼妹", age=_age_text(day), day=day, chars=int(cfg["themeChars"]),
         themes="\n".join(f"- [{t['id']}] {'、'.join(d[5:] for d in (t.get('days') or [])[-10:])}（共 {len(t.get('days') or [])} 天）"

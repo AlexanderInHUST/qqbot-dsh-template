@@ -159,11 +159,6 @@ export async function resolveSafeAddresses(hostname) {
   return ordered.length ? ordered : [addresses[0].address];
 }
 
-export async function resolveSafeHost(hostname) {
-  const [first] = await resolveSafeAddresses(hostname);
-  return first;
-}
-
 export async function validateFetchUrl(raw) {
   let url;
   try {
@@ -325,6 +320,14 @@ async function requestOnce(url, addresses, limit, binary = false, totalMs = REQU
     lastError.message = `${lastError.message}（已尝试 ${attempts} 个地址）`;
   }
   throw lastError ?? new Error(`请求失败：${url.hostname}`);
+}
+
+export async function readPublicText(urlString) {
+  const { url, addresses } = await validateFetchUrl(urlString);
+  if (url.protocol !== 'https:' || url.port) throw new Error('只支持公网 HTTPS');
+  const result = await requestOnce(url, addresses, 16384, 'file', 4000);
+  if (result.statusCode !== 200) throw new Error('数据源不可用或重定向');
+  return new TextDecoder('utf-8', { fatal: true }).decode(result.buffer);
 }
 
 export async function safeFetch(urlString, maxChars = 50000) {

@@ -1,5 +1,6 @@
 // 控制台静态校验：在无法跑 Playwright 的环境里，替代性地检查 HTML/JS 结构契约。
 import fs from 'node:fs';
+import { toolPanel } from '../src/capabilities/registry.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // 独立发语音工具在仓库上一级（不在本仓库里）：位置解析与"不在时怎么跳过"走共享口径。
@@ -29,7 +30,8 @@ const pages = [...new Set([...html.matchAll(/data-page="([a-z0-9-]+)"/g)].map((m
 ok(JSON.stringify(views) === JSON.stringify(pages), 'data-view 与 data-page 一一对应', `${views.length} 个：${views.join(', ')}`);
 
 console.log('## 工具开关');
-const tools = [...html.matchAll(/data-v2-tool="([A-Za-z]+)"/g)].map((m) => m[1]);
+const tools = toolPanel({}).map(row => row.flag);
+ok(html.includes('renderToolPanel(r.toolPanel)') && tools.length === 43, '面板从能力目录生成');
 ok(tools.includes('sendVoice'), 'sendVoice 开关存在', `共 ${tools.length} 个开关`);
 ok(new Set(tools).size === tools.length, '工具开关无重复');
 

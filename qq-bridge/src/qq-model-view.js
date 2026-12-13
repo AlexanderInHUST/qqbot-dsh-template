@@ -132,3 +132,8 @@ export function compactModelData(data) {
 export function serializeModelData(data) {
   return JSON.stringify(compactModelData(data));
 }
+
+export function deliveryError(data, fallback) {
+  if (!Array.isArray(data?.spoken) || (!data.spoken.length && !data.uncertain?.length)) return fallback;
+  return `${fallback}\n实发回执（不要重发）：${serializeModelData({ spoken: data.spoken, uncertain: data.uncertain, notSent: data.notSent, hint: data.hint })}`;
+}

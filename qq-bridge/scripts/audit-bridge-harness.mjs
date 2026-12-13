@@ -1,6 +1,14 @@
 // Execute the real bridge initialization/functions against temporary files and fake peers.
 // No production config, QQ connection, DSH process, or persistent home is accessed.
 import fs from 'node:fs';
+import * as toolPolicy from '../src/capabilities/policy.js';
+import * as toolRegistry from '../src/capabilities/registry.js';
+import * as toolReceipts from '../src/capabilities/receipts.js';
+import * as adminTools from '../src/http/admin/tools.js';
+import { checkConversation } from '../src/http/agent/conversation.js';
+import { agentActions } from '../src/http/agent/actions.js';
+import { createWorkshop } from '../src/workshop/service.js';
+import { saveSocialConfig } from '../src/http/admin/social-config.js';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -22,6 +30,8 @@ import * as presetPrompt from '../src/preset-prompt.js';
 import * as stateAcl from '../src/state-acl.mjs';
 import * as freeTimeLib from '../src/free-time.js';
 import * as roleCardLib from '../src/role-card.js';
+import * as speechContractLib from '../src/speech-contract.js';
+import * as geminiSpeechLib from '../src/gemini-speech.js';
 import * as stateBlocksLib from '../src/state-blocks.js';
 import * as privacyLib from '../src/privacy-policy.js';
 import * as replyGateLib from '../src/reply-gate.js';
@@ -53,8 +63,6 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fs.writeFileSync(target, typeof content === 'string' ? content : JSON.stringify(content));
   }
   const calls = { created: [], archived: [], sent: [], prompts: [], follows: [], cancelled: [], images: [], faces: [], http: [], forks: [] };
-  // 语音发送在桥接里是**直接 fetch 网关**（与文本/表情共用 sendChain，但要自己带 record 段），
-  // 所以这里给 VM 注入一个记录型 fetch：既不让测试真的发 QQ 消息，又能断言发出的段内容。
   const fakeFetch = async (url, init = {}) => {
     const body = (() => { try { return JSON.parse(init.body ?? '{}'); } catch { return init.body; } })();
     calls.http.push({ url: String(url), body });
@@ -159,6 +167,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   const timers = new Set();
   let schedulerRef = null;
   const context = vm.createContext({
+    ...toolPolicy, ...toolRegistry, ...toolReceipts, ...adminTools, checkConversation, agentActions, saveSocialConfig,
+    createWorkshop: options => createWorkshop({ ...options, mentor: () => { throw new Error('离线环境'); } }),
     fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, TextDecoder, console: process.env.HARNESS_LOG ? console : { log() {}, error() {} },
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
@@ -177,10 +187,11 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
-    // qqbot_agent：自由时间活动菜单（bridge.js 里 import 时把 activities 改名成 freeTimeActivities）
     ...freeTimeLib, freeTimeActivities: freeTimeLib.activities,
     // qqbot_agent：人格卡处理（每次唤醒都会同步一次 state/role-card-v2.md）
     ...roleCardLib,
+    ...speechContractLib,
+    ...geminiSpeechLib,
     // 二代状态分块存盘（src/state-blocks.js）
     ...stateBlocksLib,
     // 家里 / 外面的分寸（src/privacy-policy.js）

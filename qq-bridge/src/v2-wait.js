@@ -42,6 +42,7 @@ export const REPLY_TIMING_DEFAULTS = Object.freeze({
   rhythmMinSamples: 3,   // 少于这么多个间隔就用 baseMs
   rhythmMinMs: 3000,
   rhythmMaxMs: 8000,
+  thinkAfterMs: 4000,
   rhythmGapMaxMs: 30000, // 同一人两条隔得比这久不算连发
   fragmentChars: 4,      // 这么短、没有结尾标点的算碎片
   fragmentExtraMs: 3000,
@@ -129,5 +130,9 @@ export function adaptiveQuietMs({ msg, toHer = false, rhythmMs = 0, hot = false 
   else if (toHer && s.question) { ms = Math.min(ms, cfg.questionMs); why.push('问她'); }
   else if (s.finished) { ms = Math.min(ms, Math.max(cfg.baseMs, cfg.questionMs)); why.push('说完了'); }
   if (hot && !(toHer && s.question)) { ms += cfg.hotExtraMs; why.push('群里热闹'); }
-  return { ms: Math.round(Math.min(cfg.maxMs, Math.max(cfg.minMs, ms))), why: why.join('、') };
+  ms = Math.round(Math.min(cfg.maxMs, Math.max(cfg.minMs, ms)));
+  const overlap = toHer && rhythmMs > 0 && cfg.enabled && cfg.holdBeforeSend && cfg.maxHoldsPerTurn > 0
+    && cfg.thinkAfterMs > 0 && !s.fragment && !s.unfinished && !s.bareAt && !s.photoOnly && !s.question && !s.finished;
+  const thinkMs = overlap ? Math.min(ms, Math.max(cfg.minMs, cfg.thinkAfterMs)) : ms;
+  return { ms, thinkMs, why: why.join('、') };
 }

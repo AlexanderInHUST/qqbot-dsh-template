@@ -123,7 +123,7 @@ export function createWake(app) {
     return true;
   }
 
-  async function sendWakePromptV2(key, reason) {
+  async function sendWakePromptV2(key, reason, replyNotBefore = 0) {
     if (cfg.socialV2?.enabled === false) return;
     if (socialV2.paused) return;
     if (!isSessionAllowed(key)) {
@@ -204,6 +204,7 @@ export function createWake(app) {
     cancelSleepTimerV2(key);
     st.wakeConfig.sleepUntil = null;
     st.wakeConfig.lastWakeAt = now;
+    st.replyNotBefore = replyNotBefore;
     st.wakeConfig.wakeCount = (st.wakeConfig.wakeCount || 0) + 1;
     st.lastWakeReason = reason;
     st.initiateNow = reason === 'initiate' ? Number(st.initiateThought?.at) || 0 : 0;
@@ -324,7 +325,28 @@ export function createWake(app) {
     return TIMER_WAKE_REASONS.has(String(reason ?? '').split(':')[0]);
   }
 
-  function scheduleWakeV2(key, reason) {
+  const prefetchTimers = new WeakMap();
+
+  function cancelPrefetch(st) {
+    clearTimeout(prefetchTimers.get(st));
+    prefetchTimers.delete(st);
+  }
+
+  function schedulePrefetch(key, st, waitMs) {
+    if (!['private', 'atMention', 'nameMention', 'addressed', 'talkBack'].includes(st.pendingWakeReason)) return;
+    cancelPrefetch(st);
+    const delay = waitMs ?? (replyTimingCfgV2().enabled ? quietLeftV2(key, st, Date.now(), null, true) : 0);
+    const timer = setTimeout(() => {
+      prefetchTimers.delete(st);
+      if (!st.pendingWakeTimer || socialV2.paused || cfg.socialV2?.enabled === false || !isSessionAllowed(key)) return;
+      if (nightSleepBlocksV2(key, st.pendingWakeReason) || isConversationBusyV2(key)) return;
+      void app.prefetchMemoryV2(key, st).catch(() => {});
+    }, Math.max(350, delay - 1500));
+    timer.unref?.();
+    prefetchTimers.set(st, timer);
+  }
+
+  function scheduleWakeV2(key, reason, retrySeq) {
     if (cfg.socialV2?.enabled === false) return;
     if (socialV2.paused) return;
     if (nightSleepBlocksV2(key, reason)) return;
@@ -333,6 +355,12 @@ export function createWake(app) {
       return;
     }
     const st = getSocialV2State(key);
+    if (!retrySeq && ['atMention', 'private', 'nameMention', 'poke', 'addressed', 'talkBack', 'bootstrap'].includes(reason) && st.lastUnreadSeq) {
+      const previous = st.deferredWake?.reason;
+      st.deferredWake = { reason: previous && wakePriorityV2(previous) > wakePriorityV2(reason) ? previous : reason,
+        seq: st.lastUnreadSeq };
+      saveSocialV2State();
+    }
     if (st.pendingWakeTimer) {
       // 合并窗口内已有待发送唤醒：按优先级升级最终原因，避免先概率后 @ 却仍按概率唤醒。
       const cur = st.pendingWakeReason || reason;
@@ -340,6 +368,7 @@ export function createWake(app) {
         st.pendingWakeReason = reason;
         log(`[reserved2] 合并窗口内升级唤醒原因 ${key}: ${cur} -> ${reason}`);
       }
+      if (reason === 'private' || key.startsWith('group:')) schedulePrefetch(key, st);
       return;
     }
     if (isConversationBusyV2(key, st)) {
@@ -369,25 +398,34 @@ export function createWake(app) {
       const wb = st.wakeBy;
       return String(key).startsWith('group:') && wb?.userId && Number(wb.at || 0) >= since - 2000 ? wb.userId : null;
     };
-    if (adaptive) batchMs = Math.max(300, quietLeftV2(key, st, Date.now(), waker()) ?? batchMs);
+    const canOverlap = () => ['private', 'atMention', 'nameMention', 'addressed', 'talkBack'].includes(st.pendingWakeReason);
+    if (adaptive) batchMs = Math.max(300, quietLeftV2(key, st, since, waker(), canOverlap()) ?? batchMs);
     const fire = () => {
       st.pendingWakeTimer = null;
       const finalReason = st.pendingWakeReason || reason;
+      let replyNotBefore = 0;
       if (adaptive && !isTimerWakeReason(finalReason)) {
-        const left = quietLeftV2(key, st, Date.now(), waker()) ?? 0;
-        const budget = rt.maxDelayMs - (Date.now() - since);
+        const now = Date.now();
+        const left = quietLeftV2(key, st, now, waker(), canOverlap()) ?? 0;
+        const budget = rt.maxDelayMs - (now - since);
         if (left > 50 && budget > 50) {
           st.pendingWakeTimer = setTimeout(fire, Math.max(100, Math.min(left, budget)));
           st.pendingWakeTimer.unref?.();
           return;
         }
+        if (canOverlap() && budget > 0) {
+          const remaining = Math.min(budget, quietLeftV2(key, st, now, waker()) ?? 0);
+          if (remaining > 50) replyNotBefore = now + remaining;
+        }
       }
+      cancelPrefetch(st);
       st.pendingWakeReason = null;
-      void sendWakePromptV2(key, finalReason).catch((error) => log(`[reserved2] 计划唤醒异常 ${key}:`, error?.message ?? error));
+      void sendWakePromptV2(key, finalReason, replyNotBefore).catch((error) => log(`[reserved2] 计划唤醒异常 ${key}:`, error?.message ?? error));
     };
     st.pendingWakeTimer = setTimeout(fire, batchMs);
     // 与其它 per-conversation 定时器保持一致：别让一个待唤醒定时器把进程钉住不退出。
     st.pendingWakeTimer.unref?.();
+    schedulePrefetch(key, st, batchMs);
     const q = adaptive ? quietNeededV2(key, st, Date.now(), waker()) : null;
     log(`[reserved2] 计划唤醒 ${key}（${reason}），${Math.round(batchMs / 100) / 10}s 后发送${q ? `（等对方说完：${Math.round(q.ms / 100) / 10}s，${q.why}）` : ''}`);
   }
@@ -447,7 +485,7 @@ export function createWake(app) {
     const stillRelevant = Number(item.seq) > readThroughSeqV2(st);
     if (stillRelevant) {
       log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}@seq${item.seq}`);
-      scheduleWakeV2(key, item.reason);
+      scheduleWakeV2(key, item.reason, item.seq);
       return { reason: item.reason, action: 'replayed' };
     }
     log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理（已展示到 seq${readThroughSeqV2(st)}），跳过补发`);
@@ -544,6 +582,7 @@ export function createWake(app) {
   function clearSocialV2Timers(key) {
     const st = socialV2.conversations.get(key);
     if (!st) return;
+    cancelPrefetch(st);
     if (st.pendingWakeTimer) {
       clearTimeout(st.pendingWakeTimer);
       st.pendingWakeTimer = null;

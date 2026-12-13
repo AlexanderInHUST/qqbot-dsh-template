@@ -42,7 +42,7 @@ export function createTellMyself(app) {
   }
   // 给 to 那边看的“在哪答应的”：家里以外的群只写“别处”
   function tellFromLabelV2(from, to) {
-    return isOutsideGroupKeyV2(to) ? '别处' : convLabelV2(from, socialV2.conversations.get(from));
+    return cfg.socialV2?.memoryPrivacy?.enabled === true || isOutsideGroupKeyV2(to) ? '别处' : convLabelV2(from, socialV2.conversations.get(from));
   }
 
   // ── 答应了先不玩 ─────────────────────────────────────────
@@ -110,7 +110,7 @@ export function createTellMyself(app) {
   // 留话存在 socialV2.notes（kind 'tell'，见 jobs.js），每处最多 TELL_NOTES_PER_KEY 条、留 keepHours
   let tellSeq = 0;
   function tellNotesOfV2(key, now = Date.now()) {
-    return notesOfV2(key, 'tell', now);
+    return notesOfV2(key, 'tell', now).filter((row) => cfg.socialV2?.memoryPrivacy?.enabled !== true || row.reviewed === true);
   }
   // 捎给 to：那边正聊着就插一句，插不进去就记着等那边下次被叫醒
   async function deliverTellV2(from, to, note, now) {
@@ -120,7 +120,8 @@ export function createTellMyself(app) {
       ? '照着做，不用回话。'
       : '照着做。这边要是得跟人说一声，就像自己想起来的那样自然地说，别提是谁让的、在哪答应的，那边聊的内容也别搬过来。';
     if (await tellWindowV2(to, `【捎给自己的话】${to}（令牌 ${st.agentToken}）你 ${whenV2(now)} 在${fromLabel}答应了：${defang(note)}\n${tail}`, '[捎话]')) return 'steered';
-    leaveNoteV2('tell', to, { id: `t${(now % 1e8).toString(36)}${(tellSeq++).toString(36)}`, from, note }, now);
+    leaveNoteV2('tell', to, { id: `t${(now % 1e8).toString(36)}${(tellSeq++).toString(36)}`, from, note,
+      reviewed: cfg.socialV2?.memoryPrivacy?.enabled === true }, now);
     return 'stored';
   }
   // 拼进 key 的唤醒提示
@@ -160,6 +161,12 @@ export function createTellMyself(app) {
       else targets = [toRaw];
     } else if (!stopPlay) {
       return { ok: false, status: 400, error: 'to 不能为空' };
+    }
+    if (note && (targets.length || stopPlay)) {
+      const destinations = stopPlay ? [...new Set([...targets, PLAY_KEY])] : targets;
+      if (!await app.relayAllowedV2(key, destinations, [note])) {
+        return { ok: false, status: 403, error: '没有确认转述授权，未捎话。先在这里确认对象和内容。' };
+      }
     }
     const result = { ok: true };
     const parts = [];
@@ -201,7 +208,7 @@ export function createTellMyself(app) {
   }
   // POST /api/socialV2/send-elsewhere 的主体（来源的令牌、工具开关在 console-server 里查过了）
   // body: { to, messages: string | string[], atUserId? }
-  async function sendElsewhereV2(key, body, now = Date.now()) {
+  async function sendElsewhereV2(key, body, now = Date.now(), beforeSend) {
     if (!tellSourceOkV2(key)) return { ok: false, status: 403, error: '只能在私聊和家里的小群里用' };
     if (tellCfgV2().ownerMinutes && !ownerSpokeV2(key, 0, now)) {
       return { ok: false, status: 403, error: '只有主人刚在这里让你去那边说的才能发；没发出去，跟这边照实说就好' };
@@ -228,6 +235,9 @@ export function createTellMyself(app) {
       if (msg.length > maxChars) return { ok: false, status: 400, error: `单条消息不能超过 ${maxChars} 字` };
       if (SENSITIVE_RE.test(msg)) return { ok: false, status: 403, error: '消息含敏感信息，已阻止发送' };
     }
+    if (!await app.relayAllowedV2(key, [to], messages)) {
+      return { ok: false, status: 403, error: '没有确认转述授权，未发送。先在这里确认对象和内容。' };
+    }
     const c = sendElsewhereCfgV2();
     while (sendElsewhereTimes.length && now - sendElsewhereTimes[0] >= 3600000) sendElsewhereTimes.shift();
     if (c.maxPerHour && sendElsewhereTimes.length >= c.maxPerHour) {
@@ -235,11 +245,11 @@ export function createTellMyself(app) {
     }
     sendElsewhereTimes.push(now);
     const st = getSocialV2State(to);
-    const fromLabel = convLabelV2(key, socialV2.conversations.get(key));
+    const fromLabel = tellFromLabelV2(key, to);
     const record = (list) => recordSentMessagesV2(to, list, { byPlay: true, relayFrom: key, relayFromLabel: fromLabel, toUserIds: atUserId ? [atUserId] : [] });
     const delays = computeGapsV2(messages, 'auto', 0, [], sendCfg);
     try {
-      const sent = await sendMessagesV2(to, messages, delays, null, atUserId);
+      const sent = await sendMessagesV2(to, messages, delays, null, atUserId, beforeSend);
       if (sent.length) record(sent);
       st.lastActionAt = now;
       saveSocialV2State();
@@ -262,7 +272,9 @@ export function createTellMyself(app) {
       }
       saveSocialV2State();
       log(`[跨窗口] ${key} → ${to} 发送失败：${error?.message ?? error}`);
-      return { ok: false, status: 500, error: `${error?.message ?? error}跟这边照实说没发出去（或只发了一部分），别说已经发了。` };
+      return { ok: false, status: error?.statusCode || 500, sent: error?.sent?.length ?? 0,
+        ...(error?.uncertain ? { uncertain: [error.uncertain] } : {}), notSent: error?.unsent,
+        error: `${error?.message ?? error}跟这边照实说没发出去（或只发了一部分），别说已经发了。` };
     }
   }
 

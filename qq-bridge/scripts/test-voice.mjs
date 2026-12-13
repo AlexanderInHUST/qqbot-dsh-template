@@ -7,6 +7,8 @@
 // 注意：**默认不真发语音**（真发会产生不可撤回的 QQ 消息）。要真发请用 CLI：
 //   node scripts/send-voice.mjs send "<音频>" group:<群号>
 import fs from 'node:fs';
+import { toolDefaults } from '../src/capabilities/policy.js';
+import { lookupTool, toolPanel } from '../src/capabilities/registry.js';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -136,7 +138,7 @@ console.log('## 配置项（AI 发语音默认关闭，等语音库准备好再�
   ok(ex.socialV2?.voice?.dir === 'audio', 'config.example.json 含 voice 段');
   // 代码里的默认值也必须一致，否则删掉 config.json 里那两行就会变回"默认开"
   const bridgeSrc = readBridgeSource(ROOT);
-  ok(/sendVoice: false,/.test(bridgeSrc), 'bridge.js 里 tools 默认 sendVoice: false');
+  ok(toolDefaults.sendVoice === false, 'tools 默认 sendVoice: false');
   ok(/cfg\.socialV2\.voice = \{\s*\n\s*enabled: false,/.test(bridgeSrc), 'bridge.js 里 voice 默认 enabled: false');
 }
 
@@ -145,8 +147,8 @@ console.log('## MCP 工具与 bridge 路由');
   const mcp = fs.readFileSync(path.join(ROOT, 'src', 'mcp-snowluma-safe.js'), 'utf8');
   ok(mcp.includes("'qq_send_voice'"), 'MCP 注册 qq_send_voice');
   ok(mcp.includes("'qq_list_voices'"), 'MCP 注册 qq_list_voices');
-  ok(mcp.includes("qq_send_voice: 'sendVoice'"), 'qq_send_voice 受 sendVoice 开关控制');
-  ok(mcp.includes("qq_list_voices: 'sendVoice'"), 'qq_list_voices 受 sendVoice 开关控制');
+  ok(lookupTool('qq_send_voice').flag === 'sendVoice', 'qq_send_voice 受 sendVoice 开关控制');
+  ok(lookupTool('qq_list_voices').flag === 'sendVoice', 'qq_list_voices 受 sendVoice 开关控制');
   const voiceBlock = mcp.slice(mcp.indexOf("'qq_send_voice'"), mcp.indexOf("'qq_list_voices'"));
   ok(voiceBlock.includes('/api/socialV2/send-voice'), 'qq_send_voice 调 /api/socialV2/send-voice');
   ok(!voiceBlock.includes("绝对路径的音频"), 'qq_send_voice 不暴露绝对路径参数');
@@ -213,8 +215,7 @@ console.log('## 控制台契约');
 {
   const html = fs.readFileSync(path.join(ROOT, 'public', 'console.html'), 'utf8');
   const bridgeSrc = readBridgeSource(ROOT);
-  ok(html.includes('data-v2-tool="sendVoice"'), '控制台有 sendVoice 工具开关');
-  ok(/const toolFlags = \[[^\]]*'sendVoice'/.test(bridgeSrc), 'config API 的 toolFlags 含 sendVoice');
+  ok(html.includes('renderToolPanel') && toolPanel({}).some(row => row.flag === 'sendVoice'), '控制台有 sendVoice 工具开关');
   const uniq = (a) => [...new Set(a)].sort();
   const views = uniq([...html.matchAll(/data-view="([a-z0-9-]+)"/g)].map((m) => m[1]));
   const pages = uniq([...html.matchAll(/data-page="([a-z0-9-]+)"/g)].map((m) => m[1]));
