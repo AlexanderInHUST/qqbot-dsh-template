@@ -1,0 +1,101 @@
+name: fish-week
+x-base: &base
+  image: fish-week:local
+  pull_policy: never
+  user: '1000:1000'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 0.35
+  mem_limit: 256m
+  memswap_limit: 256m
+  pids_limit: 32
+  restart: unless-stopped
+  environment: &clock
+    START: ${START:?missing START}
+    END: ${END:?missing END}
+  logging:
+    options: {max-size: 2m, max-file: '2'}
+x-worker: &worker
+  <<: *base
+  environment:
+    <<: *clock
+    DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?missing provider}
+    AIOHUB_API_KEY: ${AIOHUB_API_KEY:?missing workshop provider}
+    DSH_HOME: /registry
+x-sandbox: &sandbox
+  <<: *base
+  image: qqbot-workshop:local
+  network_mode: none
+  mem_limit: 192m
+  memswap_limit: 192m
+  ulimits: {core: 0, nofile: 128, fsize: 0}
+services:
+  collector:
+    <<: *base
+    network_mode: none
+    command: [collect]
+    volumes:
+      - source:/live:ro
+      - ${LAB_DATA:?missing LAB_DATA}/shelf:/shelf:ro
+      - ${LAB_DATA}/inbox:/inbox
+  shelf:
+    <<: *base
+    command: [shelf]
+    networks: [public]
+    volumes: ["${LAB_DATA}/shelf:/shelf"]
+  alpha:
+    <<: *worker
+    command: [agent, alpha]
+    networks: [alpha]
+    volumes:
+      - &inbox ${LAB_DATA}/inbox:/inbox:ro
+      - &registry ../../../config/dsh/home.cordis.patch.yml:/registry/cordis.patch.yml:ro
+      - ${LAB_DATA}/alpha:/work
+      - alpha-ipc:/run/workshop:ro
+  beta:
+    <<: *worker
+    command: [agent, beta]
+    networks: [beta]
+    volumes: [*inbox, *registry, "${LAB_DATA}/beta:/work", "beta-ipc:/run/workshop:ro"]
+  gamma:
+    <<: *worker
+    command: [agent, gamma]
+    networks: [gamma]
+    volumes: [*inbox, *registry, "${LAB_DATA}/gamma:/work", "gamma-ipc:/run/workshop:ro"]
+  delta:
+    <<: *worker
+    command: [agent, delta]
+    networks: [delta]
+    volumes: [*inbox, *registry, "${LAB_DATA}/delta:/work", "delta-ipc:/run/workshop:ro"]
+  alpha-box:
+    <<: *sandbox
+    volumes: ["alpha-ipc:/run/workshop"]
+  beta-box:
+    <<: *sandbox
+    volumes: ["beta-ipc:/run/workshop"]
+  gamma-box:
+    <<: *sandbox
+    volumes: ["gamma-ipc:/run/workshop"]
+  delta-box:
+    <<: *sandbox
+    volumes: ["delta-ipc:/run/workshop"]
+  report:
+    <<: *base
+    network_mode: none
+    command: [report]
+    volumes:
+      - ${LAB_DATA}:/results:ro
+      - ${LAB_DATA}/report:/out
+networks:
+  public: {}
+  alpha: {}
+  beta: {}
+  gamma: {}
+  delta: {}
+volumes:
+  source: {external: true, name: qqbot_agent_bridge-state}
+  alpha-ipc: {}
+  beta-ipc: {}
+  gamma-ipc: {}
+  delta-ipc: {}
