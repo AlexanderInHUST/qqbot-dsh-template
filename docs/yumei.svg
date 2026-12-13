@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 204" width="1080" height="204" role="img" aria-labelledby="title">
+  <title id="title">鱼妹 · 星空下，小鱼游过一串对话气泡</title>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0.7">
+      <stop stop-color="#141d48"/><stop offset=".52" stop-color="#244577"/><stop offset="1" stop-color="#22797e"/>
+    </linearGradient>
+    <linearGradient id="fin" x2=".8" y2="1">
+      <stop stop-color="#fff2bf"/><stop offset="1" stop-color="#ff908b"/>
+    </linearGradient>
+    <path id="star" d="M0-8Q1-1 8 0Q1 1 0 8Q-1 1-8 0Q-1-1 0-8" fill="#fff2be"/>
+    <clipPath id="bounds"><rect width="1080" height="204" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1080" height="204" fill="url(#sky)"/>
+    <path d="M0 142Q160 235 381 164T780 163T1090 119V205H0Z" fill="#70efdd" opacity=".13"/>
+    <path d="M0 174C277 90 376 260 680 163S941 86 1080 158V210H0Z" fill="#0f1b47" opacity=".33"/>
+    <path d="M-8 116C160 236 281 46 440 132S729 205 862 126S1043 79 1090 80" stroke="#8fdcdd" stroke-dasharray="3 9" fill="none"/>
+    <g fill="#a4ebe3">
+      <circle cx="116" cy="55" r="2.5"/><circle cx="194" cy="90" r="2"/><circle cx="232" cy="45" r="3"/>
+      <circle cx="410" cy="67" r="2"/><circle cx="638" cy="30" r="2"/><circle cx="746" cy="111" r="3"/>
+      <circle cx="874" cy="45" r="2.5"/><circle cx="950" cy="145" r="2"/><circle cx="92" cy="157" r="2"/>
+    </g>
+    <use href="#star" x="62" y="71"/><use href="#star" x="331" y="36"/><use href="#star" x="386" y="158"/>
+    <use href="#star" x="705" y="61"/><use href="#star" x="840" y="153"/><use href="#star" x="994" y="43"/>
+    <g transform="translate(529 101) rotate(-7)">
+      <path d="M-50 0Q-71-32-101-29Q-87-7-93 0Q-87 9-101 30Q-74 32-50 0M-27-24Q-10-61 23-40L32-23" fill="url(#fin)"/>
+      <path d="M-64 0C-22-59 52-45 72 0C49 46-25 55-64 0" fill="#fff6df"/>
+      <path d="M-63 0C-21-57 49-47 72 0Q29-26-7-5Q-29 8-63 0M-10 4Q-6 25-34 23Q-33 6-10 4" fill="url(#fin)"/>
+      <circle cx="42" cy="-2" r="5.5" fill="#182144"/><ellipse cx="37" cy="11" rx="8" ry="4" fill="#ffb09e"/>
+    </g>
+    <g fill="none" stroke="#b5fff0" stroke-width="2.5">
+      <circle cx="619" cy="85" r="4"/><circle cx="638" cy="72" r="7"/>
+      <path d="M746 41h55a18 18 0 0 1 18 18v10a18 18 0 0 1-18 18h-35l-21 12 3-12a18 18 0 0 1-20-18V59a18 18 0 0 1 18-18Z"/>
+    </g>
+    <path d="M756 64h35" stroke="#b5fff0" stroke-width="7" stroke-linecap="round" stroke-dasharray=".1 17"/>
+  </g>
+</svg>

@@ -65,10 +65,12 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
   - 所有 `*__browser_run_code_unsafe` 都藏、都拒；
   - `hideOtherSide`：聊天看不到 play 的那条浏览器连接、桌面和 bili_watch，play 看不到聊天那条（两条连的是同一个浏览器，见“浏览器”）；qq-chat-v2 的 hideTools 还藏了按坐标点、拖的 6 个 `mcp__sandbox-browser-chat__browser_mouse_*`；
   - 一台电脑的守卫（src/shared-browser.js，守卫行 `sharedBrowser:false` 关）：聊天那条连接要动页面（navigate、click、type…）先 `browser_tabs new` 开一页自己的，只在那页上动；看、截图（snapshot、take_screenshot 等只读的）哪页都行；不能关整个浏览器、不能按 index 关页，只能关自己开的那页；切页（select）以后、play 关页切页以后、两边都 170 秒没用（浏览器多半自己关过）以后自己那页不算了，要重新开。状态在全局（`Symbol.for('qqbot.sharedBrowser')`），两个 preset 共用。看不到 extras bili_watch 那条连接，算少了只会让她多开一页；
-  - qq-chat-v2 的 `hideTools` 藏 8 个不用的 qq_ 工具、snowluma_status 和换成原生工具的那 34 个的 MCP 版；qq-play 用 `hidePrefixes`（`mcp__snowluma__`、`mcp__snowluma-host__`）把 snowluma 的 MCP 整个藏掉，QQ 的事只用 7 个原生工具。调了藏起来的 MCP 版、而这边有同名原生工具时，守卫的错误写“改名了，现在叫 qq_xxx（不用填 key 和 token）”，她看到就换（压缩前的会话记录里都是老名字）。
+  - qq-chat-v2 的 `qqRole: chat` 从 `qq-bridge/src/capabilities/registry.js` 派生 SnowLuma 隐藏项（34 个原生同名、7 个旧项）。qq-play 整个隐藏 SnowLuma MCP，只保留 7 个原生 QQ 工具。qq-chat 只做黑话学习，不给原生和 SnowLuma QQ 工具。老别名只提示换名，不替模型重新执行。
+  - `src/capabilities/domains/qq.js` 声明 43 个开关与副作用；`policy.js` 供原生、MCP、Bridge 和面板复用。新增工具先更新目录和契约测试。`cd qq-bridge && node scripts/capability-report.mjs` 在假配置下核对三个角色的 QQ 清单，`--json` 可导出。专业包对照只用于离线实验，不改线上清单。
+  - 第 43 组是 `socialV2.tools.skills`（默认关）。启用后 `qq_skill_run` 默认只在主人私聊与自由时间各自可用；技能创作、夜间复盘、总结、修正和复核只调用已注册的 `aiohub-opus / claude-opus-5-5`，失败不回退。声明式应用与独立 Docker JS 程序人工发布，数据单独保存在 `state/workshop.sqlite`。见 `docs/SKILL-WORKSHOP.md`。
 - QQ 工具有两种：
   - 原生工具：能力表 src/qq-capabilities.js（一个工具一条：说明、参数、哪边能用、调桥接哪个接口），DSH 插件 plugins/qq-agent-presets/qq-native-tools.mjs 照它注册（preset 里 `qq-native-tools` 行，`config.side`）。两边都用（`config.side`）：
-    - qq-play 7 个：qq_mark_read、qq_set_mood、qq_send_message、qq_send_screenshot、qq_draw、qq_make_video、qq_send_meme，不填 key、token，发去哪写在 `to` 里；
+    - qq-play 默认 7 个：qq_mark_read、qq_set_mood、qq_send_message、qq_send_screenshot、qq_draw、qq_make_video、qq_send_meme，不填 key、token，发去哪写在 `to` 里；启用工坊后另有独立的 qq_skill_run；
     - qq-chat-v2 40 个（含 6 个 qq_file_*；表情包、语音的看各自总开关）：只管调用它的这个聊天，没有 `to`；照旧填了 key、token 就拿掉，key 填的是别处直接退回、让她用 qq_send_elsewhere / qq_tell_myself。qq_reply 走 /api/socialV2/send-message；qq_wait_for_messages 私聊最多等 600 秒，插件用 node:http 不用 fetch（fetch 300 秒断）。
     - 插件把 DSH 的会话 id 放在 `x-agent-session` 头里，控制台按 state/sessions.json 换成那个会话自己的令牌（console-server.js 开头的关卡，认不出的会话 403），之后的权限、限额还是各接口原来那套；`GET /api/socialV2/whoami` 告诉插件是哪个窗口。
     - DSH 不替原生工具查参数，`checkArgs` 查（多填 key/token、to 写错直接退回）。schema 只能用 type/oneOf/properties/required/additionalProperties/items/enum/const，数字范围写在说明里。
@@ -102,6 +104,7 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
   - 话说一半（然后、但是、我跟你说、逗号结尾）或只 @ 了一下 +5 秒；只发了照片截图 +4 秒（表情包不算）；几个字的碎片 +3 秒；
   - 问她的话说完了（问号、吗、几点…）2 秒；带句号叹号的不超过 3 秒；家里以外的群正热闹（60 秒 ≥6 条 ≥3 人）+1 秒；总共夹在 1.5~12 秒。
   - 用在合并唤醒（到点还没说完就再等，从第一条算最多 `maxDelayMs` 15 秒；群里只等叫她的那个人说完，旁人接着聊不算；定时类唤醒不管）、一轮里的等待（她填的 quietMs 只会更久）、回复门控的 quietMs。日志 `grep 计划唤醒` 带“等对方说完：Xs，原因”。
+  - `replyTiming.thinkAfterMs` 默认 4000，0 关。普通长节奏消息在等候中提前开始同一轮思考，Bridge 的 QQ 工具写请求仍等原安静窗口到期，补话退回模型。只影响直接叫她的聊天；角色、思考强度和一轮内显式等待不变。
   - `enabled:false`（代码默认）回到下面的死时间。
 - 唤醒合并 `wake.batchWindowMs` 3000（replyTiming 关着时用），以全局配置为准。`maxWakePerHour` / `maxWakePerMinute` 0（不限）。
 - 会话正忙时进来的唤醒，回合结束后整个队列过一遍，只补发触发它的那条还没给她看过的（几条并进同一次唤醒）。日志 `grep 跳过补发`。
@@ -119,6 +122,7 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
 
 ### 发话
 
+- `enqueueSend`（`bridge.js`）按会话串行发送，跨会话只在起发时按 `sendDelayMs` 错峰，不等其他聊天的打字间隔和网络回执。
 - 像人打字那样发（`send.human`）：条间隔 600 毫秒 + 每字 120 毫秒，±30%，夹在 0.4~4 秒。
   - 一次最多几条 `maxBubbles`：私聊 4、家里的群 4、别的群 4（代码默认 2），多的并进最后一条。
   - 长的一条拆短（`split`，真人会把一句长话拆成几个短句连着发，都有代码默认）：超过 `longChars` 30 字的，先在 。！？； 和换行处断，还长的句子再在 ，、 处断；每段至少 `minChars` 6 字（短的并回去），引号括号里不断，带链接、CQ 码的整条不动，断处的 。，、； 去掉。全部最多 `maxTotal` 8 条，超了就把同一条拆出来的相邻两段挑最短的并回去。并条数上限才提示她（`merged`），光拆不提示；“连发了多条”的提示按她自己写的条数（≥4）算。`split.enabled:false` 关。
@@ -145,7 +149,7 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
 - 她换头像时 extras `/describe-avatar` 描述一次，写进身份行。日志 `grep avatar`。
 - 截图 `qq_send_screenshot(key, token, tabIndex?)`：两边都能截电脑上的任何一页（一台电脑，连 `socialV2.screenshot.url`，默认 8931）。不填 tabIndex：聊天这边 10 分钟内自己看过的那页，不然 play 正看着的那页（src/browser-tabs.js 的 `pickLastPage`）；play 截自己正看着的。家里以外的群也能截 play 的页。浏览器多半关着（play 没在玩、两边 170 秒都没用，`browserAwake`）时聊天这边不截，退回“先打开网页再截”，免得把浏览器重新开起来截一张空白页。现在只用来截网页；以前的 canvas 画法（about:blank / data: 页）代码还认，记成 `[截图:自己画的画]`。
 - 画画 `qq_draw(key, token, prompt, caption?)`（`tools.draw`，src/app/draw.js，配置 `socialV2.draw`，都有代码默认）：
-  - aiohub 的图像接口，bridge 环境变量 `AIOHUB_API_KEY`（docker-compose.yml 传进去）。先用 `gpt-image-2.5-flare-2026-09-08`，失败（没了、限流、超时 240 秒、出错）换 `fallbackModel` `gpt-image-2`；审核拒了（400 + safety 之类）不换。一张一两分钟（实测 101 秒）。
+  - aiohub 的图像接口，bridge 环境变量 `AIOHUB_API_KEY`（docker-compose.yml 传进去）。先用 `gpt-image-2.5-flare-2026-09-08`，只在明确拒单（404、429）时换 `fallbackModel` `gpt-image-2`；审核拒绝不换；超时、断线等未知结果不换、不重投，先核对。一张一两分钟（实测 101 秒）。
   - 风格是八岁小孩的蜡笔画，以后跟着年龄换（见“长大”；`style` 可整个替换），她的 prompt 只写画什么，接在风格后面。
   - 工具马上返回，一张一张排着画（最多排 `maxPending` 2 张，两张开画至少隔 `minIntervalMs` 60 秒，重启前开画的也算；aiohub 实测一分钟两张），画好 bridge 自己发、记成 `[画:描述] caption`。正在聊就 steer【画好了】/【没画成】，不在就留话（`socialV2.notes` 里 kind `draw`），下次唤醒写【画画】；没画成还用 `draw` 唤醒叫她一次去照实说。还在画的每次唤醒都写着。
   - 每天 `dailyLimit` 100 张（没画成的不算），大群也能画。play 画给聊天算一回分享（`playShare`）。
@@ -285,7 +289,7 @@ QQ 群“仿真群友”鱼妹：QQ 小号（SnowLuma）+ qq-bridge 二代仿真
   - `antiPollution` 过滤玩笑、技术闲聊（`tech_reason`）。日志 `grep digest`。
   - 只记以后用得上的（不然记的大多是鸡毛蒜皮）：提示分家里（`STRICT_HOME`，家里人的小事也记）和大群（`STRICT_OUTSIDE`，一段几十条通常一条都不记，拿不准不记；游戏里升几级、职业天赋这种天天变的，和只发生一回的小事也不记）；她答应群友的事记在 self 下；抽的时候给它看这些人卡上已有的条目（`_card_lines`），卡上有的不再记。
   - 她说过的自己：她说的、关于她自己以后还成立的事（喜欢、不喜欢、不吃什么、怕什么、习惯，哪个群说的都记，别人逗她顺着说的也算）digest 记成 self 的 `kind=trait`（模型在 fact 上填 `lasting:true`），写成“我说过我……”带日期和起因；当时的状态、答应别人的事、被人问“哪个好吃”“二选一”当场挑的一个不算。不然她自己的话从不进长期记忆，压缩笔记一压掉，第二天就不认自己说过的话。半衰期 `memory.traitHalfLifeDays` 60 天，单独一个池子 `memory.maxTraits` 60 条（和她自己的事共用上限的话，trait 淡得慢，满了先挤掉的是她答应别人的事），不折成印象；已有的 trait 每次都列给 digest（标 lasting），改口了 update 成最后的说法。唤醒时和别的记忆一样按相关度给。她自己的 memory_note 写不成 trait。长大的证据照旧不算家里以外的群说的。
-- 挑选和遗忘 extras/memory.py：按字二元组 + IDF 算相关度，强度按半衰期衰减，聊到了才算 hit 延长。每天 3 点 consolidate。不用向量库，因为 DeepSeek 没有 embedding 接口。
+- 挑选和遗忘 extras/memory.py：按字二元组 + IDF 算相关度，强度按半衰期衰减，聊到了才算 hit 延长。每天 3 点 consolidate。附加召回由 extras/recall_index.py 复用同一查询向量做 SQLite 向量 + FTS5 排名融合，DeepSeek 选零或一项。私聊、群聊、主动和自由时间的外发范围、`memory.semanticScopes` 与回退见 docs/MEMORY-SQLITE.md。
 - 记“以后会用到的”（人记东西是按以后会不会用到留的；只按条数上限挤，她反复看的东西一两天就被随手刷到的挤掉）：
   - 群友的事只进他们的人物卡（`memory.friendInbox`，要 people 开着）：唤醒时（带 key 的 recall）不给原文，只给卡。people.py 改过卡、事实过了 `inboxDays` 4 天就挪进存档（`carded`），一直没进卡的 `inboxMaxDays` 14 天后也挪（`inbox-expired`）。3 点 `flush_inbox` 先给有到期事实、又比上次改卡新的人改一次卡再挪。群友没有“印象”：折印象只折 self 和群。主人的事实照旧给、照旧留。
   - 见闻的半衰期夜里定（extras/themes.py）：3 点看刚过完的那天（她的一天从 05:00 算）的见闻，模型给 `keep` 0 鸡毛蒜皮 / 1 可能聊到 / 2 多半还会用到，半衰期 `keepHalfLifeDays` 1 / 4 / 14 天，代替她自己填的 interest（她填的大多是“超喜欢”）。刚记的 `logProtectHours` 36 小时内挤不掉，`maxLogs` 300（config/extras.json，代码默认 30）。
@@ -403,7 +407,7 @@ docker compose up -d --force-recreate dsh bridge ui-forward
 - 模型容易把“自由时间”当任务快速做完：不要在提示里给它可凑的数字指标（包括还剩几分钟），由 bridge 掐时间、含糊地劝它继续。以前按“看够 4~8 样”劝，她一样东西不到一分钟，七八分钟就收尾了。
 - 联网搜索（web-search-safe MCP）：`webSearch.provider=anthropic`，走 DeepSeek 官方的 Anthropic 兼容接口 `https://api.deepseek.com/anthropic/v1` + `deepseek-flash` + 服务端 web_search（一次几秒到十几秒），返回中文简答 + 来源（实测一次 4~13 秒）。DSH 启动 stdio MCP 时会把名字带 KEY/TOKEN/SECRET/PASSWORD 的环境变量全删掉，所以 key 必须写在 `webSearch.apiKey` 里，换 DeepSeek key 时这里也要改。
 - 长期记忆自动整理（extras/digest.py）：bridge 每收到一条白名单消息就 POST extras `/digest/notify {key,userId}`（不带内容），extras 只数条数；攒够 `memory.digest.minMessages`（15）条且安静 10 分钟才用 OneBot 历史拉这个会话（主人说过话不用凑条数；一直在聊满 60 分钟也拉；条数不够的安静后最晚 `maxWaitHours` 6 小时拉一次；拉失败 10 分钟起翻倍退避到 1 小时），没人说话的会话一次都不拉。拉下来后让 LLM 抽取事实 + 主人叮嘱（subject=rules），水位和待整理计数（pending）在 extras 的 /data/digest.json，日志 `docker compose logs extras | grep digest`。rules 只认 OneBot 给的 user_id 是 ownerQQ 或 extraOwnerQQ 的行（代码强制，不靠 LLM），总会注入、不淘汰、她自己删不了。LLM 是推理模型：max_tokens 包含推理，`consolidate.complete` 用 reasoning_effort=high（环境变量 LLM_REASONING_EFFORT 可改）+ max_tokens 65536，以前 6000 时思考写满额度、正文为空。
-- 长期记忆的挑选和遗忘（extras/memory.py）：不用 mem0/Letta 这类开源方案，因为它们要 embedding 模型 + 向量库，DeepSeek 没有 embedding 接口。现在的做法：
+- SQLite 存储与可选索引见 `docs/MEMORY-SQLITE.md`。只有经授权才能将历史正文或查询发送给向量服务。表达旁路和人格审阅见 `docs/CONTINUITY.md`、`docs/PERSONA-REVIEW.md`。
   - 相关度：bridge 唤醒时把最近 12 条聊天当 `query` 发给 `/recall`，按字二元组 + IDF 算相关度。
   - 强度：`0.5^(天数/半衰期)`，半衰期 self 7 天、人/群 30 天（`memory.halfLifeDays`），“印象”（kind=summary）×4。
   - 排序：每个主体取 `0.6×相关 + 0.4×强度` 的前 15 条。光被注入不刷新；只有真聊到了（相关度 ≥ hitThreshold 或共有 2 个以上稀有词）才算一次 hit，hit 会重置时钟，半衰期 ×(1+0.5×hits)，12 小时内只加一次。稀有词：中文二元组要落在两边都有的三字词组里（共有三元组）、且只在 ≤4 条记忆里出现才算数；单独撞上的二元组（“吃饭”“上班”）只帮排序（on_topic 最多 0.5），不算 hit。不这样的话记忆少时什么二元组都像稀有词，随口一句“记得吃饭”就会让不相干的长笔记一直“又聊到了”。见闻另外总带最新记的 `memory.recallRecentLogs`（默认 4）条。
